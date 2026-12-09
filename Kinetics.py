@@ -22,7 +22,7 @@ from math import gcd
 from typing import Iterable
 import numpy as np
 import sympy as sp
-from Symbols_def import temp, h, kb, hc, JtoeV, constants
+from Symbols_def import temp, h, kb, hc, JtoeV, constants, cov
 
 
 @dataclass(slots=True)
@@ -99,6 +99,16 @@ def first_existing_attr(obj, names: Iterable[str], default=None):
 class RConstants:
     def __init__(self, model):
         self.model = model
+        self.coverage_by_site = {}
+        participating_names = {item.species for process in model.processes.values()
+                               for item in (*process.reactants, *process.products)}
+        for name in sorted(participating_names):
+            species = model.species[name]
+            if not is_adsorbed_like(species):
+                continue
+            sites = species.sites
+            weight = 1 if species.nsites is None else species.nsites
+            self.coverage_by_site[sites] = (self.coverage_by_site.get(sites, 0) + weight * sp.Symbol(name))
         self.build()
 
     def build(self):
@@ -125,6 +135,28 @@ class RConstants:
     def is_molecule(species):
         return species.kind.lower() == "molecule"
 
+    def coverage_property(self, name, base):
+        species = self.species(name)
+        thermo = species.thermo
+        if not species.coverage_model:
+            return getattr(thermo, base)
+        expr = getattr(thermo, base + "_theta")
+        if expr is None:
+            raise ValueError(f"{name}: missing {base}_theta. Run Energy(model) before RConstants(model).")
+        sites = species.sites
+        if sites not in self.coverage_by_site:
+            raise ValueError(f"{name}: no participating adsorbate defines coverage for site type {sites!r}.")
+        return sp.sympify(expr).xreplace({cov: self.coverage_by_site[sites]})
+
+    def gibbs3d(self, name):
+        return self.coverage_property(name, "gibbs3d")
+
+    def gibbs2d(self, name):
+        return self.species(name).thermo.gibbs2d
+
+    def q3d(self, name):
+        return self.coverage_property(name, "q3d")
+
     def gibbs3d(self, name):
         return self.species(name).thermo.gibbs3d
 
@@ -133,6 +165,9 @@ class RConstants:
 
     def q3d(self, name):
         return self.species(name).thermo.q3d
+
+
+
 
     def state_gibbs3d(self, items):
         total = sp.Integer(0)
@@ -168,14 +203,13 @@ class RConstants:
             if self.is_molecule(species):
                 total += item.coefficient * species.thermo.gibbs2d
             else:
-                total += item.coefficient * species.thermo.gibbs3d
+                total += item.coefficient * self.gibbs3d(item.species)
         return total
 
     def state_q3d(self, items):
         total = sp.Integer(1)
         for item in items:
-            species = self.species(item.species)
-            total *= species.thermo.q3d ** item.coefficient
+            total *= self.q3d(item.species) ** item.coefficient
         return total
 
     def sticky(self, process, activation):
@@ -191,7 +225,7 @@ class RConstants:
             if self.is_molecule(species):
                 qts *= self.adsorption_qts(species, item.coefficient, activation,)
             else:
-                qts *= species.thermo.q3d ** item.coefficient
+                qts *= self.q3d(item.species) ** item.coefficient
         return qts / qr
 
     def adsorption_qts(self, species, coefficient, activation):
@@ -236,7 +270,7 @@ class RConstants:
             if self.is_molecule(species):
                 qts *= species.thermo.q2d ** item.coefficient
             else:
-                qts *= species.thermo.q3d ** item.coefficient
+                qts *= self.q3d(item.species) ** item.coefficient
         return qts
 
     def adsorbing_molecule(self, process):
@@ -399,7 +433,7 @@ class Profile:
         self.model.profile.data = self.data
 
     def build(self) -> list[list[str]]:
-        data: list[list[str]] = [["Process", "Kind", "Reaction", f"G(T={self.temp_num} K) [eV]", "Ea [eV]", "Er [eV]"]]
+        data: list[list[str]] = [["Process", "Kind", "Reaction", f"E0 [eV]", "Ea [eV]", "Er [eV]"]]
         for process in self.model.processes.values():
             react_state = self.state_key(process.reactants)
             product_state = self.state_key(process.products)
@@ -411,12 +445,7 @@ class Profile:
                 g_ts = self.state_energy(ts_state)
             else:
                 ts_label = ""
-                if process.kind.upper() == "A":
-                    g_ts = self.state_energy_adsorption_ts(react_state)
-                elif process.kind.upper() == "D":
-                    g_ts = self.state_energy_adsorption_ts(product_state)
-                else:
-                    g_ts = None
+                g_ts = None
             ea = g_ts - g_react if g_ts is not None else None
             er = g_product - g_react
             reaction = " > ".join([self.state_label(react_state), ts_label, self.state_label(product_state),])
@@ -440,21 +469,19 @@ class Profile:
         return first_existing_attr(thermo, ["gibbs_theta", "gibbs3d"])
 
     def state_energy(self, state) -> float:
+        """Total DFT electronic energy E0 of a reaction state."""
         if state in self.cache:
             return self.cache[state]
         value = 0.0
         for name, coefficient in state:
-            expr = self.species_gibbs(name).subs(constants)
-            value += coefficient * self.evaluate_at_temperature(expr)
+            species = self.model.species[name]
+            value += coefficient * float(species.energy0)
         self.cache[state] = value
         return value
 
     def state_energy_adsorption_ts(self, state) -> float:
-        value = 0.0
-        for name, coefficient in state:
-            expr = self.species_gibbs_adsorption_ts(name).subs(constants)
-            value += coefficient * self.evaluate_at_temperature(expr)
-        return value
+        """Electronic energy of the specified state."""
+        return self.state_energy(state)
 
     def evaluate_at_temperature(self, expr) -> float:
         func = sp.lambdify(temp, expr, ("numpy", "sympy"))

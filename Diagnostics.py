@@ -327,10 +327,18 @@ class Diagnostics:
 
 		if kinetics is None:
 			raise ValueError("Kinetic results are unavailable. Run RConstants(model) before Diagnostics(model).")
+		k_args = (temp, *concentration_vec)
 		k_func = {}
+		k_exprs = []
 		for pid in process_ids:
 			kin = kinetics.by_process[pid]
-			k_func[pid] = sp.lambdify(temp, sp.sympify(kin.krate0).subs(constants), "numpy")
+			expr = sp.sympify(kin.krate0).subs(constants)
+			unresolved = expr.free_symbols.difference(k_args)
+			if unresolved:
+				names = ", ".join(sorted(str(symbol) for symbol in unresolved))
+				raise ValueError(f"Process {pid}: unresolved symbols in krate0: {names}")
+			k_exprs.append(expr)
+			k_func[pid] = sp.lambdify(k_args, expr, "numpy", cse=True)
 		r_forward_exprs = []
 		r_backward_exprs = []
 		for forward, backward in step_pairs:
@@ -352,6 +360,10 @@ class Diagnostics:
 		dr_net_dtheta_sym = r_net_vec.jacobian(concentration_vec)
 		dr_forward_dk_sym = r_forward_vec.jacobian(k_sym_list)
 		dr_forward_dtheta_sym = r_forward_vec.jacobian(concentration_vec)
+		dk_dstate = sp.Matrix(k_exprs).jacobian(concentration_vec)
+		j_sym += df_dk_sym * dk_dstate
+		dr_net_dtheta_sym += dr_net_dk_sym * dk_dstate
+		dr_forward_dtheta_sym += dr_forward_dk_sym * dk_dstate
 		derivatives = {"jacobian": sp.lambdify(all_variables, j_sym, "numpy"),
 					   "df_dk": sp.lambdify(all_variables, df_dk_sym, "numpy"),
 					   "dr_net_dk": sp.lambdify(all_variables, dr_net_dk_sym, "numpy"),
@@ -365,11 +377,12 @@ class Diagnostics:
 					 "all_variables": all_variables,}
 		return functions, derivatives
 
-	def k_values(self, temperature_value: float, functions) -> np.ndarray:
-		return np.asarray([functions["k_func"][pid](temperature_value) for pid in functions["process_ids"]], dtype=float)
+	def k_values(self, temperature_value: float, concentration, functions) -> np.ndarray:
+		args = (temperature_value, *concentration)
+		return np.asarray([functions["k_func"][pid](*args) for pid in functions["process_ids"]], dtype=float,)
 
 	def rates_at(self, temperature_value: float, concentration: np.ndarray, functions):
-		k_values = self.k_values(temperature_value, functions)
+		k_values = self.k_values(temperature_value, concentration, functions)
 		all_values = (temperature_value, *concentration, *k_values)
 		r_forward = np.asarray(functions["r_forward_func"](*all_values), dtype=float).flatten()
 		r_backward = np.asarray(functions["r_backward_func"](*all_values), dtype=float).flatten()
@@ -415,13 +428,15 @@ class Diagnostics:
 		concentration_guess = np.asarray(concentration_guess, dtype=float,).copy()
 		concentration_guess = np.nan_to_num(concentration_guess, nan=0.0, neginf=0.0, posinf=1.0e30,)
 		concentration_guess = np.maximum(concentration_guess, 0.0,)
-		k_values = self.k_values(temp_num, functions)
 		def residual(x):
-			return np.asarray(functions["f_func"](temp_num, *x, *k_values), dtype=float).ravel()
+			k_trial = self.k_values(temp_num, x, functions)
+			return np.asarray(functions["f_func"](temp_num, *x, *k_trial), dtype=float,).ravel()
+
 		solution = least_squares(residual, concentration_guess, bounds=(0, np.inf))
 		gas_indices = context["gas_indices"]
 		concentration = clip_concentrations(self.model, context["dynamic_species"], context["surfaces"],
 											context["adsorbates_by_surface"], gas_indices, solution.x,)
+		k_values = self.k_values(temp_num, concentration, functions)
 		return concentration, k_values, (temp_num, *concentration, *k_values)
 
 	def equilibrium_control(self, context, functions, derivatives, eps: float = 1e-30) -> TableResult:

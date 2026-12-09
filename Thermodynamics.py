@@ -53,6 +53,7 @@ class ThermodynamicProperties:
 	gibbs3d: sp.Expr | float = 0.0
 	gibbs2d: sp.Expr | float = 0.0
 	# Coverage interpolation
+	energy0_theta: sp.Expr | None = None
 	q3d_theta: sp.Expr | None = None
 	gibbs3d_theta: sp.Expr | None = None
 
@@ -383,6 +384,7 @@ class Interpolation:
 	def build_species(self, species):
 		thermo = species.thermo
 		if not species.coverage_model:
+			thermo.energy0_theta = sp.sympify(species.energy0)
 			thermo.q3d_theta = thermo.q3d
 			thermo.gibbs3d_theta = thermo.gibbs3d
 			return
@@ -395,19 +397,18 @@ class Interpolation:
 			q3d, gibbs3d = self.build_point(species, point)
 			q3d_values.append(q3d)
 			gibbs3d_values.append(gibbs3d)
+		thermo.energy0_theta = self.interpolate(theta_values, [point.energy0 for point in points])
 		thermo.q3d_theta = self.interpolate(theta_values, q3d_values)
 		thermo.gibbs3d_theta = self.interpolate(theta_values, gibbs3d_values)
 
-	def build_point(self, point):
-		qvib = PartitionFunctions.qvib(point.frequencies)
-		zpe = Enthalpy.zero_point_energy(point.frequencies)
-		cpvib = Enthalpy.vibrational_cp(point.frequencies)
-		hvib = sp.integrate(cpvib, temp)
-		svib = Entropy.vibrational_entropy(point.frequencies)
-		q = qvib
-		enthalpy = point.energy0 + zpe + hvib
-		gibbs = enthalpy - temp * svib
-		return q, gibbs
+	@staticmethod
+	def build_point(species, point):
+		freqs = point.frequencies
+		q3d = species.thermo.qelec * PartitionFunctions.qvib(freqs)
+		enthalpy = (point.energy0 + Enthalpy.zero_point_energy(freqs) + Enthalpy.hvib(freqs)
+		entropy = (species.thermo.selec + Entropy.vibrational_entropy(freqs))
+		gibbs = enthalpy - temp * entropy
+		return q3d, gibbs
 
 	@staticmethod
 	def interpolate(theta_values, values):

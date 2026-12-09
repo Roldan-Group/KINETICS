@@ -9,9 +9,7 @@ by Alberto Roldan
 """
 
 from __future__ import annotations
-import argparse
-import re
-import time
+import argparse, re, time, math
 from dataclasses import dataclass, field
 from enum import Enum
 import sympy as sp
@@ -59,9 +57,10 @@ class Species:      # SYSTEMS in the reaction (not in coverage)
     molsite: str | None = None
     volume: sp.Expr | None = None
     pressure: sp.Symbol | None = None
-    area: float | None = None  # surface properties
-    sites: str | None = None
-    nsites: int | None = None
+    area: float | None = None   # m^2 per site for surfaces
+    sites: str | None = None    # Identity of the associated surface site
+    nsites: float | None = None   # Number of occupied sites
+    maxsites: int | None = None # Maximum number of available sites in the atomistic surface model
     coverage_model: list[CoveragePoint] = field(default_factory=list)
 
 @dataclass
@@ -239,18 +238,24 @@ def parse_system(lines, i):
             continue
         if line.startswith("MODEL_COVERAGE"):
             i += 1
-            while not lines[i].startswith("END_MODEL_COVERAGE"):
-                key, value = split_keyword(lines[i])
-                if key == "POINT":
-                    fields = value.split()
-                    coverage = float(fields[0])
-                    energy0 = float(fields[1])
-                    frequencies = []
-                    if len(fields) > 2:
-                        frequencies = [float(x) for x in fields[2:]]
-                    species.coverage_model.append(CoveragePoint(coverage=coverage, energy0=energy0,
-                                                                frequencies=frequencies,))
+            while i < len(lines):
+                coverage_line = strip_comment(lines[i])
+                if coverage_line == "END_MODEL_COVERAGE":
+                    break
+                if not coverage_line:
+                    i += 1
+                    continue
+                key, value = split_keyword(coverage_line)
+                if key != "POINT":
+                    raise ValueError(f"{species.name}: unexpected keyword {key!r} in MODEL_COVERAGE.")
+                fields = value.split()
+                if len(fields) < 2:
+                    raise ValueError(f"{species.name}: POINT requires coverage and electronic energy.")
+                species.coverage_model.append(CoveragePoint(coverage=float(fields[0]), energy0=float(fields[1]),
+                                                            frequencies=[float(x) for x in fields[2:]],))
                 i += 1
+            else:
+                raise ValueError(f"{species.name}: missing END_MODEL_COVERAGE.")
         else:
             key, value = split_keyword(line)
             if key == "TYPE":
@@ -291,6 +296,10 @@ def parse_system(lines, i):
                     raise ValueError(f"{species.name}: invalid MOLSITE definition: {value}")
             elif key == "IACAT":
                 species.area = float(value)
+            elif key == "MAXSITES":
+                species.maxsites = int(value)
+                if species.maxsites <= 0:
+                    raise ValueError(f"{species.name}: MAXSITES must be positive.")
             elif key == "ISITES":
                 fields = value.split()
                 if len(fields) == 1:
@@ -303,6 +312,12 @@ def parse_system(lines, i):
                     raise ValueError(f"{species.name}: invalid ISITES definition: {value}")
 
         i += 1
+
+    if species.maxsites is not None:
+        if species.kind.lower() != "surface":
+            raise ValueError(f"{species.name}: MAXSITES can only be defined for surface species.")
+            if species.sites is None:
+                raise ValueError(f"{species.name}: MAXSITES requires an ISITES definition.")
     return species, i + 1
 
 def molecular_prop(model: MKModel) -> MKModel:
@@ -314,8 +329,8 @@ def molecular_prop(model: MKModel) -> MKModel:
             continue
         if surface.sites is None:
             raise ValueError(f"{surface.name}: surface has no ISITES definition.")
-        if surface.area is None:
-            raise ValueError(f"{surface.name}: surface has no IACAT area.")
+        if (surface.area is None or not math.isfinite(surface.area) or surface.area <= 0.0):
+            raise ValueError(f"{surface.name}: IACAT must be a finite, positive area per site.")
         if surface.sites in surfaces_by_site:
             raise ValueError(f"Multiple surfaces use the site label {surface.sites!r}.")
         surfaces_by_site[surface.sites] = surface
@@ -328,8 +343,7 @@ def molecular_prop(model: MKModel) -> MKModel:
             if len(molsite) != 1:
                 raise ValueError(f"{species.name}: multiple MOLSITE labels are not currently supported: {molsite}")
             molsite = molsite[0]
-        # Species without MOLSITE do not participate in adsorption.
-        if molsite is None:
+        if molsite is None:        # Species without MOLSITE do not participate in adsorption.
             continue
         surface = surfaces_by_site.get(molsite)
         if surface is None:
@@ -339,7 +353,7 @@ def molecular_prop(model: MKModel) -> MKModel:
             occupied_sites = 1.0
         if occupied_sites <= 0:
             raise ValueError(f"{species.name}: nmolsites must be positive, got {occupied_sites}.")
-        species.area = occupied_sites * surface.area / surface.nsites
+        species.area = occupied_sites * surface.area
     """ Assign the standard-state molecular volume to all gas molecules. """
     p0 = sp.Integer(101325.0)   # Pa
     for species in model.species.values():
@@ -348,6 +362,30 @@ def molecular_prop(model: MKModel) -> MKModel:
         species.volume = kb * temp / p0
 
     return model
+
+def validate_coverage_models(model: MKModel) -> None:
+    """Validate and organise coverage-dependent configurations."""
+    surfaces_by_site = {species.sites: species for species in model.species.values() if species.kind.lower() == "surface"}
+    for species in model.species.values():
+        if not species.coverage_model:
+            continue
+        surface = surfaces_by_site.get(species.sites)        # Identify the associated surface.
+        if surface is None:
+            raise ValueError(f"{species.name}: no surface associated with site type {species.sites!r}.")
+        if surface.maxsites is None:
+            raise ValueError(f"{surface.name}: MAXSITES is required for the coverage model of {species.name}.")
+        for point in species.coverage_model:        # Validate individual coverage points.
+            if (not math.isfinite(point.coverage) or not 0.0 <= point.coverage <= 1.0):
+                raise ValueError(f"{species.name}: invalid coverage {point.coverage}.")
+            if not math.isfinite(point.energy0):
+                raise ValueError(f"{species.name}: non-finite energy at {point.coverage} ML.")
+            if not all(math.isfinite(freq) for freq in point.frequencies):
+                raise ValueError(f"{species.name}: non-finite frequencies at {point.coverage} ML.")
+        species.coverage_model.sort(key=lambda point: point.coverage)        # Sort by increasing coverage.
+        # Detect duplicate coverage points.
+        for previous, current in zip(species.coverage_model, species.coverage_model[1:],):
+            if math.isclose(previous.coverage, current.coverage, rel_tol=0.0, abs_tol=1e-8,):
+                raise ValueError(f"{species.name}: duplicate coverage point at {current.coverage} ML.")
 
 def read_input(filename: str) -> MKModel:
     model = MKModel()
@@ -397,6 +435,7 @@ def read_input(filename: str) -> MKModel:
             raise ValueError(f"Unknown top-level instruction: {line}")
         i += 1
     molecular_prop(model)
+    validate_coverage_models(model)
     return model
 
 

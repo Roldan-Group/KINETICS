@@ -289,6 +289,7 @@ class ThermodynamicsReporter:
             self.plot_heat_capacity(species, species_dir)
             self.plot_gibbs(species, species_dir)
             self.plot_ir_spectrum(species, species_dir)
+            self.plot_coverage_energy(species, species_dir)
 
     def species_dir(self, species):
         path = self.root / species.name
@@ -408,6 +409,47 @@ class ThermodynamicsReporter:
     def plot_gibbs(self, species, species_dir):
         self.plot_fields(species, species_dir, ["gibbs3d"], "Gibbs.svg", "Gibbs free energy, $G$ $(eV)$",)
 
+    def plot_coverage_energy(self, species, species_dir):
+        if not species.coverage_model:
+            return
+        points = sorted(species.coverage_model, key=lambda point: point.coverage,)
+        coverages = np.asarray([point.coverage for point in points], dtype=float,)
+        energies = np.asarray([point.energy0 for point in points], dtype=float,)
+        # Validate coverage-dependent data
+        if len(np.unique(coverages)) != len(coverages):
+            raise ValueError(f"SYSTEM = {species.name}: Duplicate coverage points in MODEL_COVERAGE.")
+        if not np.all(np.isfinite(coverages)):
+            raise ValueError(f"SYSTEM = {species.name}: Non-finite coverage values.")
+        if not np.all(np.isfinite(energies)):
+            raise ValueError(f"SYSTEM = {species.name}: Non-finite electronic energies.")
+        # Reference electronic energy at zero coverage
+        zero_idx = np.where(np.isclose(coverages, 0.0, atol=1e-8))[0]
+        if len(zero_idx) > 0:
+            energy_ref = energies[zero_idx[0]]
+        else:
+            energy_expr = sp.interpolate(list(zip(coverages, energies)), sp.Symbol("theta"),)
+            energy_ref = float(energy_expr.subs(sp.Symbol("theta"), 0.0))
+        energies = energies - energy_ref        # Relative electronic energies
+        fig, ax = plt.subplots(figsize=(8, 6), clear=True)     # Interpolated DFT electronic energy
+        if len(coverages) > 1:
+            theta = sp.Symbol("theta")
+            energy_expr = sp.interpolate(list(zip(coverages, energies)), theta,)
+            energy_func = sp.lambdify(theta, energy_expr, "numpy")
+            theta_grid = np.linspace(coverages.min(), coverages.max(), 500,)
+            energy_grid = np.broadcast_to(energy_func(theta_grid), theta_grid.shape,)
+            ax.plot(theta_grid, energy_grid, color=icolour[0], linestyle=iliner[0], linewidth=2)
+        ax.scatter(coverages, energies, color=icolour[0], edgecolors="black", s=65, zorder=3)
+        ax.axhline(y=0.0, color="black", linestyle=":", linewidth=0.5, alpha=0.7,)
+        ax.tick_params(labelsize=16)
+        ax.set_xlabel(r"Coverage, $\theta$ (ML)", fontsize=18)
+        ax.set_ylabel(r"$E_0(\theta)-E_0(0)$ (eV)", fontsize=18)
+        ax.set_title(species.name, fontsize=18)
+        ax.set_xlim(0.0, 1.0)
+        ax.legend(fontsize=12, frameon=False)
+        fig.tight_layout()
+        fig.savefig(species_dir / "E0_coverage.svg", dpi=300, transparent=True,)
+        plt.close(fig)
+
     def plot_ir_spectrum(self, species, species_dir, *, freq_min=500.0, freq_max=4500.0, points=5000, sigma=8.0,):
         """Plot the intrinsic IR spectrum of one species."""
         frequencies = getattr(species, "frequencies", []) or []
@@ -442,6 +484,7 @@ class ThermodynamicsReporter:
         fig.tight_layout()
         fig.savefig(species_dir / "IR_spectrum.svg", dpi=300, transparent=True, bbox_inches="tight",)
         plt.close(fig)
+
 
 class KineticsReporter:
     def __init__(self, model, output_dir="./"):
@@ -643,7 +686,7 @@ class KineticsReporter:
                 raise ValueError(f"Malformed kinetic-profile row {row_number}: expected {expected_columns} "
                                  f"columns, got {len(row)}.")
         output_file = self.root / "Profile.txt"
-        Writer.write(output_file, header, rows, title=("Free-energy profile of the elementary kinetic processes"),)
+        Writer.write(output_file, header, rows, title=("Electronic-energy profile of the elementary kinetic processes"),)
         #print(f"  Written kinetic profile: {output_file}", flush=True,)
         return output_file
 
@@ -997,14 +1040,15 @@ class DiagnosticsReporter:
             labels = [(f"{chem_label(reactant)}$\\rightarrow$"
                        f"{chem_label(product)}") for reactant, product, _ in pathway.edges]
             values = [flux for _, _, flux in pathway.edges]
-            fig, ax = plt.subplots(figsize=(10, 6), clear=True)
+            fig_height = max(5.0, 0.45 * len(labels) + 2.0)
+            fig, ax = plt.subplots(figsize=(12, fig_height), clear=True)
             y = np.arange(len(labels))
             ax.barh(y, values)
             ax.tick_params(axis="x", labelsize=16, pad=2.5,)
             ax.tick_params(axis="y",)
             ax.set_yticks(y)
-            ax.set_yticklabels(labels, fontsize=18,)
-            ax.set_xlabel("Net Flux ($s^{-1}$)", fontsize=18,)
+            ax.set_yticklabels(labels, fontsize=16,)
+            ax.set_xlabel("Steady-State Net Flux ($s^{-1}$)", fontsize=18,)
             ax.set_title(f"Reaction pathway at {pathway.temperature:g} K", fontsize=18,)
             fig.tight_layout()
             fig.savefig(directory / f"pathway_{pathway.temperature:g}K.svg", dpi=300, transparent=True,)

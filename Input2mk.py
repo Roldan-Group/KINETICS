@@ -75,7 +75,8 @@ class SystemDefinition:
     icoverage: list[float] | None = None
     nsites: float | None = None
     sites: str | None = None
-    model_coverage: list[CoveragePoint] = field(default_factory=list)
+    maxsites: int | None = None
+    model_coverage: list[str] = field(default_factory=list)
 
 @dataclass
 class CoveragePoint:
@@ -151,6 +152,8 @@ def parse_species_process(text):
     species = []
     for term in text.split("+"):
         term = term.strip()
+        if not term:
+            continue
         m = re.match(r'^([0-9]*\.?[0-9]+)\s+(.+)$', term)
         if m:
             coeff = float(m.group(1))
@@ -187,6 +190,10 @@ def parse_system(system, line):
             except ValueError:
                 site_words.append(word)
         system.sites = " ".join(site_words) if site_words else None
+    elif key == "MAXSITES":
+        system.maxsites = int(value)
+        if system.maxsites <= 0:
+            raise ValueError(f"SYSTEM = {system.name}: MAXSITES must be a positive integer.")
     elif key == "IPRESSURE":
         system.ipressure = [float(v) for v in value.split()]
     elif key == "ICOVERAGE":
@@ -231,13 +238,16 @@ def parse_input(path):
                 current = SystemDefinition(name=name)
             elif line.upper() == "END":
                 current.system_type = determine_system_type(current)
+                if current.maxsites is not None:
+                    if current.system_type != "Surface":
+                        raise ValueError(f"SYSTEM = {current.name}: MAXSITES can only be defined for surfaces.")
+                    if not current.sites:
+                        raise ValueError(f"SYSTEM = {current.name}: MAXSITES requires a surface site identity "
+                                         "defined through ISITES.")
                 systems.append(current)
                 current = None
             elif current is not None:
                 parse_system(current,line)
-
-    system_lookup = {system.name: system for system in systems}
-
     return InputModel(globals=globals_, processes=process, systems=systems)
 
 
@@ -427,7 +437,8 @@ def write_processes(fh, reactions):
         fh.write(f"PROCESS = {r.kind} {process_expression(r)}\n")
     fh.write("\n")
 
-def write_system(fh, system: SystemDefinition):
+def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDefinition],
+                 surface_lookup: dict[str, SystemDefinition]):
     fh.write(f"SYSTEM = {system.name}\n")
     fh.write(f" TYPE = {system.system_type}\n")
     fh.write(f" SYSPATH = {system.syspath}\n")
@@ -485,30 +496,70 @@ def write_system(fh, system: SystemDefinition):
             fh.write(f" ISITES = {system.sites}\n") # Surfaces
     if system.system_type == "Surface":
         if system.area is not None:
-            fh.write(f" IACAT = {system.area:.6e}\t# m^2\n")
+            fh.write(f" IACAT = {system.area:.6e}\t# m^2 per site\n")
+        if system.maxsites is not None:
+            fh.write(f" MAXSITES = {system.maxsites}\t\t# available adsorption sites\n")
     if system.system_type == "Adsorbate":
         if system.icoverage is not None:
             fh.write(" ICOVERAGE = " + " ".join(map(str, system.icoverage)) + "\t# ML\n")
         else:
             fh.write(" ICOVERAGE = 0.0\t# ML\n")
     if system.model_coverage:
-        fh.write(" MODEL_COVERAGE\t# cov(ML)   E0   Frequencies(cm^-1)\n")
-        for cov_name in system.model_coverage:
+        if system.sites not in surface_lookup:
+            raise ValueError(f"SYSTEM = {system.name}: No surface defined for site type {system.sites!r}.")
+        surface = surface_lookup[system.sites]
+        if surface.maxsites is None:
+            raise ValueError(f"SYSTEM = {surface.name}: MAXSITES is required for coverage-dependent modelling.")
+        maxsites = surface.maxsites
+        fh.write(" MODEL_COVERAGE\t# cov(ML) E0(eV) Frequencies(cm^-1)\n")
+        coverage_names = list(dict.fromkeys([system.name] + system.model_coverage))
+        for cov_name in coverage_names:
+            if cov_name not in system_lookup:
+                raise ValueError(f"SYSTEM = {system.name}: Unknown coverage reference {cov_name!r}.")
             cov_system = system_lookup[cov_name]
+            if cov_system.sites != system.sites:
+                raise ValueError(f"SYSTEM = {cov_name}: Inconsistent surface site type.")
             nsites = cov_system.nsites
-            coverage = 1.0 - 1.0/nsites
+            if nsites is None:
+                raise ValueError(f"SYSTEM = {cov_name}: Number of occupied sites is undefined.")
+            if not 0 <= nsites <= maxsites:
+                raise ValueError(f"SYSTEM = {cov_name}: Invalid occupied sites ({nsites}) for MAXSITES = {maxsites}.")
+            if cov_system.energy is None:
+                raise ValueError(f"SYSTEM = {cov_name}: Electronic energy is undefined.")
+            coverage = nsites / maxsites
             fh.write(f"  POINT = {coverage:.6f} {cov_system.energy:.8f}")
-            if cov_system.frequencies:
-                fh.write(" ".join(f"{f:.3f}" for f in cov_system.frequencies) + "\n")
+            for freq in cov_system.frequencies:
+                fh.write(f" {freq:.3f}")
+            fh.write("\n")
         fh.write(" END_MODEL_COVERAGE\n")
     fh.write("END\n\n")
 
 def write_mk(outfile, model):
+    system_lookup = {system.name: system for system in model.systems}
+    surface_lookup = {}    # Associate each site identity with its surface.
+    for system in model.systems:
+        if system.system_type != "Surface":
+            continue
+        if system.sites is None:
+            continue
+        if system.sites in surface_lookup:
+            raise ValueError(f"Multiple surfaces defined for site type {system.sites!r}.")
+        surface_lookup[system.sites] = system
+    # Identify coverage reference configurations.
+    coverage_references = {name for system in model.systems for name in system.model_coverage}
+    # Identify species explicitly involved in reactions.
+    reaction_species = {item.species for process in model.processes for item in (process.reactants
+                                                                                 + (process.ts or [])
+                                                                                 + process.products)}
     with open(outfile, "w") as fh:
         write_globals(fh, model.globals)
         write_processes(fh, model.processes)
         for system in model.systems:
-            write_system(fh, system)
+            if (system.name in coverage_references and system.name not in reaction_species
+                    and system.system_type != "Surface"):
+                continue
+            write_system(fh, system, system_lookup, surface_lookup,)
+
 
 # --- Frequencies and Others
 def remove_comment(line):
@@ -567,11 +618,14 @@ def molecular_data(atoms, tol=1e-3):
     inertia = atoms.get_moments_of_inertia() * 1.66053906660e-47    # in kg m^2
     return masses, natoms, linear, inertia.tolist()
 
-def surface_area(atoms):
+def surface_area(atoms, maxsites: int = 1):
+    """Calculate the surface area per adsorption site in m^2."""
+    if maxsites <= 0:
+        raise ValueError("MAXSITES must be greater than zero.")
     cell = atoms.get_cell()
     area_ang2 = np.linalg.norm(np.cross(cell[0], cell[1]))
     area_m2 = area_ang2 * 1.0e-20   # A^2 --> m^2
-    return area_m2
+    return area_m2 / maxsites
 
 def find_equilibrium(displacements):
     return displacements[0]
@@ -703,7 +757,8 @@ def main(inputfile):
             system.frequencies_2d = get_frequencies_2d(frequencies, eigenvectors[:nfreq])
         else:
             if system.system_type == "Surface":
-                system.area = surface_area(atoms)
+                maxsites = (system.maxsites if system.maxsites is not None else 1)
+                system.area = surface_area(atoms, maxsites)
             system.frequencies = frequencies
             system.ir_intensities = normalize_ir(ir_intensities)
 

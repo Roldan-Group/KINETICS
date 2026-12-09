@@ -247,7 +247,7 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 	class SolverWorkLimit(RuntimeError):
 		pass
 	rhs_call_count = 0
-	solver_limits = {"LSODA": 500000, "BDF": 15000, "Radau": 25000,}
+	solver_limits = {"LSODA": 500000, "BDF": 25000, "Radau": 25000,}
 
 	def ode_system(t_num, y_scaled, *args):
 		nonlocal rhs_call_count
@@ -263,7 +263,7 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 				  f"  min(y)={np.min(y_physical):.4e}  max(y)={np.max(y_physical):.4e}", flush=True,)
 			'''for surface_name in surfaces:
 				occupied = sum(nsites(model, dynamic_species[idx]) * y_physical[idx]
-				               for idx in adsorbates_by_surface[surface_name])
+							   for idx in adsorbates_by_surface[surface_name])
 				print(f"        {surface_name}: occupied={occupied:.8e}, free={1.0 - occupied:.8e}", flush=True,)'''
 		if rhs_call_count > rhs_call_limit:
 			raise SolverWorkLimit(f"Exceeded {rhs_call_limit} RHS evaluations at T={args[0]:g} K")
@@ -322,7 +322,7 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 				  flush=True,)
 			break
 		print(f" WARNING: {method} failed at T={arguments[0]:g} K.\n  Message           : {trial.message}\n"
-			  f"  Last reached time : {trial.t[-1] if trial.t.size else t_span[0]:.16e}\n"
+			  f"  Last reached time : {trial.t[-1] if len(trial.t) else t_span[0]:.16e}\n"
 			  f"  Function calls    : {trial.nfev}\n  Jacobian calls    : {trial.njev}\n"
 			  f"  Linear algebra operations : {trial.nlu}\n"
 			  "  Moving to the next solver.", flush=True,)
@@ -445,56 +445,61 @@ class TPR:
 		self.results = self.build()
 		ensure_experiment_results(model).tpr = self.results
 
-	def build_surface_only_tpd_equations(self, *, tpd_equations: dict[str, list[sp.Expr],],
-										 tpd_factors: dict[str, list[float],], adsorbates: list[str],) -> dict[str, list[sp.Expr],]:
-		"""    Construct TPD equations containing only elementary processes that involve no gas-phase molecules.
-			The TPD equation arrays contain only processes for which:            process.kind.upper() != "A"        """
-		tpd_process_items = [(process_id, process,) for (process_id, process,) in self.model.processes.items()
+	def build_surface_only_tpd_equations(self, *, tpd_equations: dict[str, list[sp.Expr]],
+										 tpd_factors: dict[str, list[float]], adsorbates: list[str],
+										 mode: str = "preparation",) -> dict[str, list[sp.Expr]]:
+		""" Construct the equations for TPR preparation or heating.
+			preparation:    Retain surface-only processes.
+							Exclude all processes involving gas-phase species.
+			heating:    Retain surface-only processes and desorption.
+						Exclude processes with gas-phase reactants.
+			The TPD arrays exclude adsorption (kind A) and reactions involving gases, but desorption    """
+		if mode not in {"preparation", "heating"}:
+			raise ValueError(f"Unknown TPR mode: {mode}")
+		tpd_process_items = [(process_id, process) for process_id, process in self.model.processes.items()
 							 if process.kind.upper() != "A"]
 		number_of_tpd_processes = len(tpd_process_items)
-		surface_only: dict[str, list[sp.Expr],] = {name: [] for name in adsorbates}
+		selected_equations = {name: [] for name in adsorbates}
 
-		# Verify that the equation arrays are aligned with the non-adsorption TPD process list.
-		for adsorbate in adsorbates:
-			contributions = tpd_equations.get(adsorbate, [],)
-			factors = tpd_factors.get(adsorbate, [],)
+		for adsorbate in adsorbates:	# Check that the arrays match the original TPD process order.
+			contributions = tpd_equations.get(adsorbate, [])
+			factors = tpd_factors.get(adsorbate, [])
 			if len(contributions) != number_of_tpd_processes:
 				raise ValueError(f"TPD contribution/process alignment failure for {adsorbate!r}: "
-								 f"{len(contributions)} contributions but {number_of_tpd_processes} non-adsorption")
+				                 f"{len(contributions)} contributions but {number_of_tpd_processes} processes.")
 			if len(factors) != number_of_tpd_processes:
-				raise ValueError(f"TPD factor/process alignment failure for {adsorbate!r}: {len(factors)} factors but "
-								 f"{number_of_tpd_processes} non-adsorption processes.")
+				raise ValueError(f"TPD factor/process alignment failure for {adsorbate!r}.")
 
-		# Retain only processes whose reactants and products contain no molecule species.
-		#print("\nTPR: classifying preparation processes", flush=True,)
 		active_process_count = 0
 		disabled_process_count = 0
-		for (tpd_index, (process_id, process,),)in enumerate(tpd_process_items):
-			involves_gas = process_involves_gas(self.model, process,)
-			if involves_gas:                        # BOTH as reactant and products in "A" and "D"
+		for tpd_index, (process_id, process) in enumerate(tpd_process_items):
+			if mode == "preparation":
+				disabled = process_involves_gas(self.model, process)
+			else:  # heating
+				disabled = any(is_molecule(self.model.species[item.species]) for item in process.reactants)
+			if disabled:
 				disabled_process_count += 1
-				#print(f"  {process_id}: DISABLED: gas exchange", flush=True,)
 				continue
 			active_process_count += 1
-			#print(f"  {process_id}: ACTIVE: surface only", flush=True,)
+
 			for adsorbate in adsorbates:
-				contribution = tpd_equations[adsorbate][tpd_index]
 				factor = float(tpd_factors[adsorbate][tpd_index])
-				# The equation generator stores a zero expression and zero factor for species unaffected by this process.
 				if factor == 0.0:
 					continue
-				surface_only[adsorbate].append(contribution)
-		print(f"  TPR preparation mechanism: {active_process_count} active surface processes,"
-			f" {disabled_process_count} gas processes disabled.", flush=True, )
-		return surface_only
+				selected_equations[adsorbate].append(tpd_equations[adsorbate][tpd_index])
+		print(f"  TPR {mode} mechanism: {active_process_count} active processes, "
+		      f"{disabled_process_count} processes disabled.", flush=True,)
+		return selected_equations
 
 	def build(self) -> list[TPRResult]:
 		_, _, tpd_equations, tpd_factors = get_equation_tuple(self.model)
 		initial_conditions, dynamic_species, surfaces, gas_indices, adsorbates_by_surface = initial_species(self.model)
 		gas_species = [dynamic_species[idx] for idx in gas_indices]
 		adsorbates = [name for name in dynamic_species if is_adsorbate(self.model.species[name])]
-		tpd_surface_equations = (self.build_surface_only_tpd_equations(tpd_equations=tpd_equations,
-																	   tpd_factors=tpd_factors, adsorbates=adsorbates,))
+		tpd_surface_equations = self.build_surface_only_tpd_equations(tpd_equations=tpd_equations, tpd_factors=tpd_factors,
+		                                                              adsorbates=adsorbates, mode="preparation",)
+		tpr_equations = self.build_surface_only_tpd_equations(tpd_equations=tpd_equations, tpd_factors=tpd_factors,
+		                                                      adsorbates=adsorbates, mode="heating",)
 		ads_symbols = [species_symbol(name) for name in adsorbates]
 		surface_expr = build_surface_expressions(self.model, dynamic_species, surfaces, adsorbates_by_surface,
 												 smooth=True, smoothing_epsilon=1.0e-16,)
@@ -520,8 +525,11 @@ class TPR:
 								 f"{len(ads_symbols)} adsorbate symbols were defined.")
 			return expressions
 
-		rhs_ads = construct_adsorbate_rhs(tpd_equations, label="full",)
+		rhs_ads = construct_adsorbate_rhs(tpd_equations, label="heating",)
 		rhs_matrix = sp.Matrix(rhs_ads)
+		unresolved = rhs_matrix.free_symbols - set(function_arguments)
+		if unresolved:
+			raise ValueError(f"Unresolved TPR RHS symbols: {unresolved}")
 		surface_rhs_ads = construct_adsorbate_rhs(tpd_surface_equations, label="surface-only",)
 		surface_rhs_matrix = sp.Matrix(surface_rhs_ads)
 		jacobian_matrix = rhs_matrix.jacobian(ads_symbols)
@@ -531,15 +539,25 @@ class TPR:
 		jac_func = sp.lambdify(function_arguments, jacobian_matrix, modules, cse=True,)
 
 		gas_rate_func: dict[str, Any] = {}
+		tpd_process_items = [process for process in self.model.processes.values() if process.kind.upper() != "A"]
 		for gas in gas_species:
 			expr = sp.Integer(0)
 			factors = tpd_factors.get(gas, [])
 			contributions = tpd_equations.get(gas, [])
-			for factor, contribution in zip(factors, contributions,):
+			if (len(factors) != len(tpd_process_items) or len(contributions) != len(tpd_process_items)):
+				raise ValueError(f"TPR gas-rate alignment failure for {gas}")
+			for process, factor, contribution in zip(tpd_process_items, factors, contributions):
+				gas_reactant = any(is_molecule(self.model.species[item.species]) for item in process.reactants)
+				if gas_reactant:
+					continue
 				if factor > 0.0:
 					expr += contribution
 			expr = expr.subs(surface_expr).subs(constants)
+			unresolved = expr.free_symbols - set(function_arguments)
+			if unresolved:
+				raise ValueError(f"Unresolved TPR gas-rate symbols for {gas}: {unresolved}")
 			gas_rate_func[gas] = sp.lambdify(function_arguments, expr, modules, cse=True,)
+
 		temperatures = self.temperature_values()
 		results: list[TPRResult] = []
 		for gas_name in gas_species:
@@ -858,6 +876,20 @@ class TPR:
 			if values.ndim == 0:
 				return float(values)
 			return values
+
+		raw_rhs = rhs_func(float(time_i), float(temperature_profile(time_i)), *np.asarray(y0, dtype=float),)
+		print("\nTPR symbolic RHS diagnostics:", flush=True)
+		for i, value in enumerate(np.asarray(raw_rhs, dtype=object).flat):
+			try:
+				numerical_value = float(value)
+			except (TypeError, ValueError):
+				print("#####################################")
+				print(f"  Equation {i}: {value}", flush=True,)
+				print(f"  Unresolved symbols: {getattr(value, 'free_symbols', set())}", flush=True,)
+				print("#####################################")
+				raise
+			if not np.isfinite(numerical_value):
+				raise FloatingPointError(f"Non-finite TPR derivative {i}: {numerical_value}")
 
 		rhs_call_count = 0
 
