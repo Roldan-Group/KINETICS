@@ -192,7 +192,7 @@ def clip_concentrations(model, dynamic_species: list[str], surfaces: list[str], 
 	y = np.asarray(y, dtype=float).copy()
 	y =  np.nan_to_num(y, nan=0.0, neginf=0.0, posinf=1.0e30,)
 	for surface_name in surfaces:
-		indices = ads_by_surface[surface_name]
+		indices = [idx for idx in ads_by_surface[surface_name] if nsites(model, dynamic_species[idx]) > 0.0]
 		total = sum(y[idx] * nsites(model, dynamic_species[idx]) for idx in indices)
 		if total > 1.0:
 			for idx in indices:
@@ -485,7 +485,7 @@ class Diagnostics:
 				else:
 					drc_f = np.nan
 				if np.any(valid_b):
-				    drc_b = np.mean(numerator_b[valid_b] / r_vec[valid_b])
+					drc_b = np.mean(numerator_b[valid_b] / r_vec[valid_b])
 				else:
 					drc_b = np.nan
 				if np.isfinite(drc_f) and np.isfinite(drc_b):

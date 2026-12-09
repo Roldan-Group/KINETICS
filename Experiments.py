@@ -133,7 +133,11 @@ def initial_species(model):
 	names = participating_species(model, include_ts=False)
 	gases = sorted(name for name in names if is_molecule(model.species[name]))
 	adsorbates = sorted(name for name in names if is_adsorbate(model.species[name]))
-	surfaces = sorted(name for name in names if is_surface(model.species[name]))
+	# Identify surface site types used by participating adsorbates.
+	site_labels = {model.species[name].sites for name in adsorbates}
+	site_labels.discard(None)
+	surfaces = sorted(name for name, species in model.species.items()
+					  if is_surface(species) and (name in names or species.sites in site_labels))
 	dynamic = gases + adsorbates
 	initial_conditions = [float(getattr(model.species[name], "pressure0", 0.0)) for name in gases]
 	initial_conditions += [float(getattr(model.species[name], "coverage0", 0.0)) for name in adsorbates]
@@ -172,7 +176,7 @@ def clip_dynamic_species(model, dynamic_species: list[str], surfaces: list[str],
 	"""Clip gases to non-negative values and enforce surface site conservation."""
 	y = np.asarray(y, dtype=float).copy()
 	for surface_name in surfaces:
-		indices = adsorbates_by_surface[surface_name]
+		indices = [idx for idx in adsorbates_by_surface[surface_name] if nsites(model, dynamic_species[idx]) > 0.0]
 		if not indices:
 			continue
 		total = np.zeros(y.shape[1]) if y.ndim == 2 else 0.0
@@ -376,9 +380,12 @@ class Isothermal:
 				expr += contribution
 			expr = expr.subs(surface_expr).subs(constants)
 			rhs.append(expr)
-
 		dynamic_symbols = [species_symbol(name) for name in dynamic_species]
 		conditions = [t, temp]
+		# Check that all symbolic dependencies have been resolved.
+		unresolved = (sp.Matrix(rhs).free_symbols - set(conditions) - set(dynamic_symbols))
+		if unresolved:
+			raise ValueError(f"Unresolved isothermal RHS symbols: {unresolved}")
 		rhs_func = sp.lambdify((*conditions, *dynamic_symbols), rhs, [{"exp": safe_exp}, "numpy"], cse=True)
 		jacobian = sp.Matrix(rhs).jacobian(dynamic_symbols)
 		jac_func = sp.lambdify((*conditions, *dynamic_symbols), jacobian, [{"exp": safe_exp}, "numpy"], cse=True)
@@ -422,10 +429,11 @@ class Isothermal:
 				#      f"expected {expected_columns} columns, got {data.shape[1]}.", flush=True,)
 				continue
 			rows.append(data)
-			if rows:
-				values = np.vstack(rows)
-			else:
-				values = np.empty((0, expected_columns), dtype=float,)
+		# Assemble all successful temperature calculations.
+		if rows:
+			values = np.vstack(rows)
+		else:
+			values = np.empty((0, expected_columns), dtype=float,)
 		headers = ["Temperature", "time", *dynamic_species, *surfaces]
 		return TimeSeriesResult(headers=headers, values=values, species=dynamic_species, surfaces=surfaces,
 								metadata={"adsorbates_by_surface": adsorbates_by_surface, "gas_indices": gas_indices,},)
@@ -466,7 +474,7 @@ class TPR:
 			factors = tpd_factors.get(adsorbate, [])
 			if len(contributions) != number_of_tpd_processes:
 				raise ValueError(f"TPD contribution/process alignment failure for {adsorbate!r}: "
-				                 f"{len(contributions)} contributions but {number_of_tpd_processes} processes.")
+								 f"{len(contributions)} contributions but {number_of_tpd_processes} processes.")
 			if len(factors) != number_of_tpd_processes:
 				raise ValueError(f"TPD factor/process alignment failure for {adsorbate!r}.")
 
@@ -488,7 +496,7 @@ class TPR:
 					continue
 				selected_equations[adsorbate].append(tpd_equations[adsorbate][tpd_index])
 		print(f"  TPR {mode} mechanism: {active_process_count} active processes, "
-		      f"{disabled_process_count} processes disabled.", flush=True,)
+			  f"{disabled_process_count} processes disabled.", flush=True,)
 		return selected_equations
 
 	def build(self) -> list[TPRResult]:
@@ -497,9 +505,9 @@ class TPR:
 		gas_species = [dynamic_species[idx] for idx in gas_indices]
 		adsorbates = [name for name in dynamic_species if is_adsorbate(self.model.species[name])]
 		tpd_surface_equations = self.build_surface_only_tpd_equations(tpd_equations=tpd_equations, tpd_factors=tpd_factors,
-		                                                              adsorbates=adsorbates, mode="preparation",)
+																	  adsorbates=adsorbates, mode="preparation",)
 		tpr_equations = self.build_surface_only_tpd_equations(tpd_equations=tpd_equations, tpd_factors=tpd_factors,
-		                                                      adsorbates=adsorbates, mode="heating",)
+															  adsorbates=adsorbates, mode="heating",)
 		ads_symbols = [species_symbol(name) for name in adsorbates]
 		surface_expr = build_surface_expressions(self.model, dynamic_species, surfaces, adsorbates_by_surface,
 												 smooth=True, smoothing_epsilon=1.0e-16,)
@@ -525,13 +533,16 @@ class TPR:
 								 f"{len(ads_symbols)} adsorbate symbols were defined.")
 			return expressions
 
-		rhs_ads = construct_adsorbate_rhs(tpd_equations, label="heating",)
+		rhs_ads = construct_adsorbate_rhs(tpr_equations, label="heating",)
 		rhs_matrix = sp.Matrix(rhs_ads)
 		unresolved = rhs_matrix.free_symbols - set(function_arguments)
 		if unresolved:
 			raise ValueError(f"Unresolved TPR RHS symbols: {unresolved}")
 		surface_rhs_ads = construct_adsorbate_rhs(tpd_surface_equations, label="surface-only",)
 		surface_rhs_matrix = sp.Matrix(surface_rhs_ads)
+		unresolved = (surface_rhs_matrix.free_symbols - set(function_arguments))
+		if unresolved:
+			raise ValueError(f"Unresolved TPR preparation symbols: {unresolved}")
 		jacobian_matrix = rhs_matrix.jacobian(ads_symbols)
 		modules = [{"exp": safe_exp}, "numpy",]
 		rhs_func = sp.lambdify(function_arguments, rhs_matrix, modules, cse=True,)
@@ -613,9 +624,9 @@ class TPR:
 			raise ValueError("The nominal pre-equilibration state contains NaN or infinity.")
 		if not np.all(np.isfinite(site_occupancies)):
 			raise ValueError("The site-occupancy array contains NaN or infinity.")
-		if np.any(site_occupancies <= 0.0):
-			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies,) if occupancy <= 0.0]
-			raise ValueError(f"All site occupancies must be positive. Invalid species: {invalid_species}.")
+		if np.any(site_occupancies < 0.0):
+			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies,) if occupancy < 0.0]
+			raise ValueError(f"Site occupancies must be non-negative. Invalid species: {invalid_species}.")
 		if np.any(y_current < 0.0):
 			negative_species = [name for name, coverage in zip(adsorbates, y_current,) if coverage < 0.0]
 			raise ValueError(f"The nominal pre-equilibration state contains negative coverages for: {negative_species}.")
@@ -753,7 +764,7 @@ class TPR:
 				if (capacity_excess <= capacity_repair_tolerance and occupancy_rate <= 0.0):
 					# The solver has crossed the capacity boundary slightly, but the vector field points back into the
 					# physical region. Project the state onto occupied_fraction = 1.
-					y_current = (y_current / occupied_fraction)
+					y_current[site_occupancies > 0.0] /= occupied_fraction
 					occupied_fraction = float(np.dot(y_current, site_occupancies,))
 					print(f"  Corrected small surface-capacity overshoot: excess={capacity_excess:.6e}, "
 						  f"d(occupied)/dt={occupancy_rate:.6e} s^-1, corrected occupied="
@@ -786,7 +797,7 @@ class TPR:
 		metadata = {"enabled": True, "surface_only": True, "gas_evolution_allowed": False, "temperature_K": float(temp_i),
 					"converged": bool(converged), "elapsed_time_s": float(elapsed_time),
 					"initial_occupied_fraction": (occupied_fraction_initial),
-					"prepared_occupied_fraction": float(np.dot(y0, site_occupancies,)),
+					"prepared_occupied_fraction": float(np.dot(y_current, site_occupancies)),
 					"initial_maximum_absolute_rate": (initial_diagnostics["maximum_absolute_rate"]),
 					"final_maximum_absolute_rate": (final_diagnostics["maximum_absolute_rate"]),
 					"initial_maximum_relative_rate": (initial_diagnostics["maximum_relative_rate"]),
@@ -849,12 +860,23 @@ class TPR:
 			raise ValueError(f"One or more adsorbates have non-finite nsites: {invalid_species}.")
 		if np.any(site_occupancies <= 0.0):
 			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies,) if occupancy <= 0.0]
-			raise ValueError(f"Adsorbate nsites must be positive. Invalid species: {invalid_species}.")
+			raise ValueError(f"Adsorbate site occupancies must be non-negative. Invalid species: {invalid_species}.")
 		initial_adsorbate = adsorbates[ads_idx]
 		y0 = np.zeros(n_adsorbates, dtype=float,)
 
 		# Initialise 95% of the available site capacity with the selected adsorbate.
-		y0[ads_idx] = (0.95 / site_occupancies[ads_idx])
+		if site_occupancies[ads_idx] == 0.0:
+			y0 = np.asarray([self.model.species[name].coverage0 for name in adsorbates], dtype=float,)
+			if not np.all(np.isfinite(y0)) or np.any(y0 < 0.0):
+				raise ValueError(f"{gas_name}: ICOVERAGE must be finite and non-negative.")
+			if not np.any(y0 > 0.0):
+				print(f"WARNING: Skipping TPR for {gas_name}. Set ICOVERAGE for the initial adsorbates.", flush=True,)
+				return None
+			initial_adsorbate = ", ".join(name for name, value in zip(adsorbates, y0) if value > 0.0)
+		else:
+			initial_adsorbate = adsorbates[ads_idx]
+			y0 = np.zeros(n_adsorbates, dtype=float)
+			y0[ads_idx] = 0.95 / site_occupancies[ads_idx]
 		total_initial_coverage = float(np.dot(y0, site_occupancies,))
 		if total_initial_coverage > 1.0 + 1.0e-8:
 			raise ValueError(f"Initial TPR coverage exceeds the available surface capacity: {total_initial_coverage:g}.")
@@ -1047,7 +1069,7 @@ class TPR:
 			maximum_occupied_fraction = float(np.max(occupied_fraction[overfilled]))
 			print(f"WARNING: Rescaling {np.count_nonzero(overfilled)} TPR output states that exceed the surface capacity."
 				  f"Maximum occupied fraction before rescaling: {maximum_occupied_fraction:.6e}.", flush=True,)
-			concentrations[overfilled, :,] /= occupied_fraction[overfilled, None,]
+			concentrations[np.ix_(overfilled, site_occupancies > 0.0)] /= (occupied_fraction[overfilled, None])
 
 		# Evaluate the gas-production spectra.
 		spectra = self.evaluate_tpr_spectra(gas_species=gas_species, gas_rate_func=gas_rate_func,

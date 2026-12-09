@@ -405,7 +405,7 @@ class Interpolation:
 	def build_point(species, point):
 		freqs = point.frequencies
 		q3d = species.thermo.qelec * PartitionFunctions.qvib(freqs)
-		enthalpy = (point.energy0 + Enthalpy.zero_point_energy(freqs) + Enthalpy.hvib(freqs)
+		enthalpy = (point.energy0 + Enthalpy.zero_point_energy(freqs) + Enthalpy.hvib(freqs))
 		entropy = (species.thermo.selec + Entropy.vibrational_entropy(freqs))
 		gibbs = enthalpy - temp * entropy
 		return q3d, gibbs
