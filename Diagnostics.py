@@ -26,7 +26,7 @@ import sympy as sp
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks
 
-from Symbols_def import temp, constants
+from Symbols_def import temp, constants, kb, JtoeV
 
 
 
@@ -71,6 +71,7 @@ class DiagnosticResults:
 	"""Main diagnostics container attached to model.diagnostics."""
 	steady_state_net_rates: TableResult | None = None
 	average_net_rates: TableResult | None = None
+	apparent_activation_energy: TableResult | None = None
 	equilibrium_control: TableResult | None = None
 	drc_assessment: TableResult | None = None
 	degree_of_rate_control: dict[str, TableResult] = field(default_factory=dict)
@@ -240,6 +241,12 @@ class Diagnostics:
 		context = self.build_context(result)
 		functions, derivatives = self.get_functions(context)
 		self.results.steady_state_net_rates, self.results.average_net_rates = self.rates(context, functions)
+		self.results.apparent_activation_energy = None
+		try:
+			self.results.apparent_activation_energy = (self.apparent_activation_energy(context, functions)) # temperature_range=(400.0, 800.0),
+		except Exception as err:
+			self.results.errors.append(f"apparent_activation_energy: {err}")
+			print(f"WARNING: Apparent activation energy: {err}", flush=True,)
 		self.results.equilibrium_control = self.equilibrium_control(context, functions, derivatives)
 		self.results.drc_assessment = self.assess_drc_validity(context, functions, derivatives)
 		self.kinetic_control(context, functions, derivatives)
@@ -316,11 +323,15 @@ class Diagnostics:
 			f_list.append(expr)
 		f_vec = sp.Matrix(f_list)
 		f_func = sp.lambdify(all_variables, f_vec, "numpy")
-		products = [name for name, species in self.model.species.items() if is_molecule(species)]
-					# and float(getattr(species, "pressure0", 0.0)) == 0.0] Alberto 21/07/2026 test
-		stoichi_pairs = np.array([[(equation_factors.get(product, [0.0] * len(process_ids))[process_index[forward]]
-									- equation_factors.get(product, [0.0] * len(process_ids))[process_index[backward]])
-								   for forward, backward in step_pairs] for product in products], dtype=float)
+
+		overall_names = dynamic_species_from_processes(self.model)
+		overall = list(self.model.equations.overall_stoichiometry)
+		if len(overall_names) != len(overall):
+			raise ValueError("Overall stoichiometry/species mismatch.")
+		products = [name for name, coefficient in zip(overall_names, overall,)
+			if (is_molecule(self.model.species[name]) and float(coefficient) > 0.0)]
+		stoichi_pairs = np.array([[equation_factors.get(product, [0.0] * len(process_ids),)[process_index[forward]]
+		                           for forward, backward in step_pairs] for product in products], dtype=float)
 		s_plus_pairs = np.array([[max(equation_factors.get(product, [0.0] * len(process_ids))[process_index[forward]],
 									  0.0) for forward, _ in step_pairs] for product in products], dtype=float)
 		kinetics = get_kinetics_results(self.model)
@@ -409,7 +420,10 @@ class Diagnostics:
 			r_net_t = np.asarray(r_net_t, dtype=float)
 			n_tail = max(1, int(0.1 * len(r_net_t)))
 			ss = np.mean(r_net_t[-n_tail:], axis=0)
-			avg = np.trapz(r_net_t, times, axis=0) / dt
+			integrate = getattr(np, "trapezoid", None)
+			if integrate is None:
+				integrate = np.trapz
+			avg = integrate(r_net_t, times, axis=0,) / dt
 			ss_table.rows.append([temp_num, *ss.tolist()])
 			avg_table.rows.append([temp_num, *avg.tolist()])
 		return ss_table, avg_table
@@ -419,7 +433,7 @@ class Diagnostics:
 		# Validation test
 		invalid = ( ~np.isfinite(concentration_guess) | (concentration_guess < 0.0))
 		if np.any(invalid):
-			species_names = self.dynamic_species_names()
+			species_names = context["dynamic_species"]
 			print("\nInvalid steady-state initial guess:", flush=True,)
 			for index in np.flatnonzero(invalid):
 				name = (species_names[index] if index < len(species_names) else f"index_{index}")
@@ -438,6 +452,114 @@ class Diagnostics:
 											context["adsorbates_by_surface"], gas_indices, solution.x,)
 		k_values = self.k_values(temp_num, concentration, functions)
 		return concentration, k_values, (temp_num, *concentration, *k_values)
+
+	def apparent_activation_energy(self, context, functions, temperature_range=None, steady_state_rtol=1.0e-4,):
+		names = context["dynamic_species"]
+		gas_indices = context["gas_indices"]
+		ads_indices = [i for i in range(len(names)) if i not in gas_indices]
+		if not gas_indices or not ads_indices:
+			raise ValueError("Gas and adsorbed species are required.")
+		# Fixed gas pressures from the input
+		pressures = np.asarray([float(self.model.species[names[i]].pressure0) for i in gas_indices], dtype=float)
+		# Overall reaction stoichiometry
+		overall = list(	self.model.equations.overall_stoichiometry)
+		overall_names = dynamic_species_from_processes(self.model)
+		if len(overall) != len(overall_names):
+			raise ValueError("Overall reaction stoichiometry is unavailable.")
+		stoichiometry = dict(zip(overall_names, overall))
+		nu = np.asarray([float(stoichiometry.get(names[i], 0.0)) for i in gas_indices], dtype=float)
+		if not np.any(nu > 0) or not np.any(nu < 0):
+			raise ValueError("Invalid overall reaction stoichiometry.")
+		# Select temperature interval
+		temperatures = np.asarray(context["temperatures"], dtype=float)
+		if temperature_range is not None:
+			Tmin, Tmax = temperature_range
+			temperatures = temperatures[(temperatures >= Tmin)	& (temperatures <= Tmax)]
+		if len(temperatures) < 3:
+			raise ValueError("At least three temperatures are required for apparent activation energy analysis.")
+		kb_ev = float((kb * JtoeV).subs(constants))
+		rows = []
+		rejected_temperatures = []
+		for T in temperatures:
+			# Use the final isothermal state as initial guess
+			states = context["concentrations"][T]
+			final_time = max(states)
+			state = np.asarray(states[final_time], dtype=float).copy()
+			state[gas_indices] = pressures
+			x0 = np.maximum(state[ads_indices], 0.0	)
+			# Evaluate complete species derivatives
+			def evaluate_state(x):
+				concentration = state.copy()
+				concentration[ads_indices] = x
+				k_values = self.k_values(T, concentration, functions)
+				rhs = np.asarray(functions["f_func"](T, *concentration, *k_values),	dtype=float,).ravel()
+				return concentration, rhs
+			# Initial residual scaling
+			try:
+				_, rhs0 = evaluate_state(x0)
+				if not np.all(np.isfinite(rhs0)):
+					raise FloatingPointError("Non-finite initial residual.")
+				scale = max(np.max(np.abs(rhs0)), 1.0e-30,)
+				def residual(x):	# Surface-only steady-state residual
+					concentration, rhs = evaluate_state(x)
+					values = list(rhs[ads_indices] / scale)
+					for surface, indices in (context["adsorbates_by_surface"].items()):
+						occupied = sum(nsites(self.model, names[i])	* concentration[i] for i in indices)
+						values.append(100.0 * max(occupied - 1.0, 0.0))
+					return np.asarray(values, dtype=float)
+				solution = least_squares(residual, x0, bounds=(0.0, np.inf), xtol=1.0e-10, ftol=1.0e-10,
+				                         gtol=1.0e-10, max_nfev=2000,)
+				concentration, rhs = evaluate_state(solution.x)
+			except (ValueError,	FloatingPointError,	OverflowError, RuntimeError,) as err:
+				print(f"WARNING: Apparent Ea rejected T={T:g} K: {err}", flush=True,)
+				rejected_temperatures.append(float(T))
+				continue
+			# Net formation/consumption of gas species
+			gas_rates = rhs[gas_indices]
+			# Overall reaction rate: least-squares projection onto stoichiometry
+			overall_rate = float(np.dot(nu, gas_rates) / np.dot(nu, nu))
+			if (not solution.success or not np.all(np.isfinite(rhs)) or not np.isfinite(overall_rate)
+					or overall_rate <= 0.0):
+				rejected_temperatures.append(float(T))
+				continue
+			# Validate surface steady state
+			surface_error = np.max(np.abs(rhs[ads_indices]))
+			# Verify overall gas-phase stoichiometry
+			stoichiometric_error = np.max(np.abs(gas_rates - nu * overall_rate))
+			tolerance = (steady_state_rtol * abs(overall_rate))
+			# Verify site conservation
+			capacity_ok = all(sum(nsites(self.model, names[i]) * concentration[i] for i in indices) <= 1.0 + 1.0e-8
+							  for indices in context["adsorbates_by_surface"].values())
+			if (surface_error > tolerance or stoichiometric_error > tolerance or not capacity_ok):
+				print(f"WARNING: Apparent Ea: rejected T={T:g} K; surface residual={surface_error:.3e}, "
+					  f"stoichiometric residual={stoichiometric_error:.3e}", flush=True,)
+				rejected_temperatures.append(float(T))
+				continue
+			rows.append([float(T), overall_rate, 1000.0 / T, np.log(overall_rate),])
+		if len(rows) < 3:
+			raise ValueError("Insufficient converged steady-state points for apparent activation energy.")
+		data = np.asarray(rows, dtype=float)
+		# Arrhenius regression
+		inverse_T = data[:, 2]
+		ln_rate = data[:, 3]
+		slope, intercept = np.polyfit(inverse_T, ln_rate, 1)
+		Ea_app = -1000.0 * kb_ev * slope
+		predicted = slope * inverse_T + intercept
+		ss_res = np.sum((ln_rate - predicted)**2)
+		ss_tot = np.sum((ln_rate - np.mean(ln_rate))**2)
+		r_squared = (1.0 - ss_res / ss_tot if ss_tot > 0.0 else np.nan)
+		print(f"\n  Overall apparent activation energy:\n    Ea       = {Ea_app:.4f} eV\n    Ea       = "
+			  f"{Ea_app * 96.485332:.2f} kJ/mol\n    R2       = {r_squared:.6f}"
+			  f"\n    Points   = {len(rows)}/{len(temperatures)}\n    T range  = {data[:, 0].min():g}–"
+			  f"{data[:, 0].max():g} K", flush=True,)
+		return TableResult(headers=["Temperature(K)", "Overall_rate", "1000/T", "ln(rate)",	"ln(rate)_fit",],
+						   rows=[[*row, float(fit)]	for row, fit in zip(rows, predicted)],
+						   metadata={"Ea_eV": float(Ea_app),"Ea_kJmol": float(Ea_app * 96.485332),
+									 "slope": float(slope),	"intercept": float(intercept),	"R2": float(r_squared),
+									 "Tmin": float(data[:, 0].min()), "Tmax": float(data[:, 0].max()),
+									 "gas_pressures": dict(zip([names[i] for i in gas_indices],	pressures.tolist(),)),
+									 "stoichiometry": dict(zip([names[i] for i in gas_indices],	nu.tolist(),)),
+									 "rejected_temperatures": rejected_temperatures,},)
 
 	def equilibrium_control(self, context, functions, derivatives, eps: float = 1e-30) -> TableResult:
 		""" It answers: the overall rate change upon a shift of the equilibrium of step i:
@@ -552,14 +674,15 @@ class Diagnostics:
 			dtheta_dk = -np.linalg.pinv(jacobian) @ df_dk
 			dr_net_dk = np.asarray(derivatives["dr_net_dk"](*all_values), dtype=float)
 			dr_net_dtheta = np.asarray(derivatives["dr_net_dtheta"](*all_values), dtype=float)
-			dr_forward_dk = np.asarray(derivatives["dr_forward_dk"](*all_values), dtype=float)
-			dr_forward_dtheta = np.asarray(derivatives["dr_forward_dtheta"](*all_values), dtype=float)
+			#dr_forward_dk = np.asarray(derivatives["dr_forward_dk"](*all_values), dtype=float)
+			#dr_forward_dtheta = np.asarray(derivatives["dr_forward_dtheta"](*all_values), dtype=float)
 			dr_net_total = ((functions["stoichi_pairs"] @ dr_net_dk)
 							+ (functions["stoichi_pairs"] @ dr_net_dtheta) @ dtheta_dk)
-			dr_forward_total = ((functions["s_plus_pairs"] @ dr_forward_dk)
-								+ (functions["s_plus_pairs"] @ dr_forward_dtheta) @ dtheta_dk)
-			alpha = np.abs(r_vec) / (np.abs(r_vec) + np.sum(np.abs(r_forward)) + eps)
-			dr_total = alpha[:, None] * dr_net_total + (1 - alpha[:, None]) * dr_forward_total
+			#dr_forward_total = ((functions["s_plus_pairs"] @ dr_forward_dk)
+			#					+ (functions["s_plus_pairs"] @ dr_forward_dtheta) @ dtheta_dk)
+			#alpha = np.abs(r_vec) / (np.abs(r_vec) + np.sum(np.abs(r_forward)) + eps)
+			#dr_total = alpha[:, Nose] * dr_net_total + (1 - alpha[:, None]) * dr_forward_total
+			dr_total = dr_net_total
 
 			mask = np.abs(r_vec) > 1e-50
 			if not np.any(mask):
@@ -654,6 +777,9 @@ class Diagnostics:
 						ir = getattr(species, "ir_intensities", []) or []
 						if not freqs or not ir:
 							continue
+						if len(freqs) != len(ir):
+							raise ValueError(f"{name}: Inconsistent IR data. {len(freqs)} frequencies and "
+							                 f"{len(ir)} intensities.")
 						amount = concentration_map.get(name, 0.0)
 						for nu, amp in zip(freqs, ir):
 							if freq_min <= nu <= freq_max:
