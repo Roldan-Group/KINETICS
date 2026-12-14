@@ -11,10 +11,31 @@ import numpy as np
 from Symbols_def import temp, h, kb, hc, cov, JtoeV, constants
 
 
+def positive_weighted_frequencies(freqs, weights=None):
+	"""  Return positive frequencies and their corresponding non-zero vibrational weights.
+		Missing weights default to unity.  """
+	freqs = np.asarray(freqs, dtype=float)
+	if freqs.ndim != 1:
+		raise ValueError("Frequencies must be a one-dimensional array.")
+	if weights is None or len(weights) == 0:
+		weights = np.ones(freqs.size, dtype=float)
+	else:
+		weights = np.asarray(weights, dtype=float)
+	if weights.shape != freqs.shape:
+		raise ValueError("Frequencies and vibrational weights have different dimensions.")
+	if not np.all(np.isfinite(freqs)):
+		raise ValueError("Non-finite vibrational frequencies.")
+	if not np.all(np.isfinite(weights)):
+		raise ValueError("Non-finite vibrational weights.")
+	if np.any((weights < 0.0) | (weights > 1.0)):
+		raise ValueError("Vibrational weights must lie between 0 and 1.")
+	mask = ((freqs > 0.0) & (weights > 0.0))
+	return freqs[mask], weights[mask]
+
+
 @dataclass
 class ThermodynamicProperties:
-	# Partition functions
-	qtrans3d: sp.Expr | float = 1.0
+	qtrans3d: sp.Expr | float = 1.0# Partition functions
 	qtrans2d: sp.Expr | float = 1.0
 	qrot: sp.Expr | float = 1.0
 	qelec: sp.Expr | float = 1.0
@@ -54,8 +75,12 @@ class ThermodynamicProperties:
 	gibbs2d: sp.Expr | float = 0.0
 	# Coverage interpolation
 	energy0_theta: sp.Expr | None = None
+	energy_zpe: sp.Expr | float = 0.0
+	energy_zpe_theta: sp.Expr | None = None
 	q3d_theta: sp.Expr | None = None
 	gibbs3d_theta: sp.Expr | None = None
+	# Thermodynamic properties at individual DFT coverages. Each entry contains: coverage, E0, Q3D, H, S, G.
+	coverage_rows: list[tuple] = field(default_factory=list)
 
 
 class PartitionFunctions:
@@ -74,20 +99,22 @@ class PartitionFunctions:
 		thermo = species.thermo
 		kind = species.kind.lower()
 		thermo.qelec = self.qelec(species)
+		thermo.qvib3d = self.qvib(species.frequencies, species.vibrational_weights,)	    # Common vibrational partition function.
+		thermo.qtrans3d = sp.Integer(1)    # Initialise other contributions.
+		thermo.qtrans2d = sp.Integer(1)
+		thermo.qrot = sp.Integer(1)
+		thermo.qvib2d = sp.Integer(1)
+		thermo.q2d = sp.Integer(0)
 		if kind == "molecule":
 			thermo.qtrans3d = self.qtrans3d(species)
 			thermo.qtrans2d = self.qtrans2d(species)
 			thermo.qrot = self.qrot(species)
-			thermo.qvib3d = self.qvib(species.frequencies)
-			thermo.qvib2d = self.qvib(species.frequencies_2d)
-			thermo.q3d = thermo.qtrans3d * thermo.qrot * thermo.qelec * thermo.qvib3d
-			thermo.q2d = thermo.qtrans2d * thermo.qrot * thermo.qelec * thermo.qvib2d
+			thermo.qvib2d = thermo.qvib3d    # Reuse the common vibrational expression.
+			qinternal = (thermo.qrot * thermo.qelec	* thermo.qvib3d)
+			thermo.q3d = thermo.qtrans3d * qinternal
+			thermo.q2d = thermo.qtrans2d * qinternal
 		elif kind in {"surface", "adsorbate"}:
-			thermo.qtrans3d = sp.Integer(1)
-			thermo.qrot = sp.Integer(1)
-			thermo.qvib3d = self.qvib(species.frequencies)
-			thermo.q2d = 0
-			thermo.q3d = thermo.qelec * thermo.qvib3d
+			thermo.q3d = (thermo.qelec * thermo.qvib3d)
 		else:
 			raise ValueError(f"{species.name}: unknown species kind {species.kind}")
 
@@ -113,6 +140,8 @@ class PartitionFunctions:
 		Adsorption Journal Of The International Adsorption Society
 		(Wiley, Weinheim, FRG, 2003). doi:10.1002/3527602658.		 page 90
 		approximation that omits nuclear spin and assumes many states are occupied, i.e. no nuclear spin included'''
+		if not species.inertia:
+			return sp.Integer(1)
 		inertia = np.asarray(species.inertia, dtype=float)
 		if species.linear:
 			moment = max(inertia)
@@ -121,7 +150,7 @@ class PartitionFunctions:
 				* sp.sqrt(np.prod(inertia)))
 
 	@staticmethod
-	def qvib(freqs):
+	def qvib(freqs, weights=None):
 		''' Chorkendorff, I. & Niemantsverdriet, J. W. "Concepts of Modern Catalysis and Kinetics."
 		Adsorption Journal Of The International Adsorption Society
 		(Wiley, Weinheim, FRG, 2003). doi:10.1002/3527602658.		 page 89
@@ -129,11 +158,11 @@ class PartitionFunctions:
 		It also consider small frequencies, when h*v ~ kb*T (v=frequencies).
 		The Zero Point Energy should be added to the energy as this qvib is to calculate the entropy (S),
 		specific head (Cp), and pre-exponential factor of Arrhenius (A). '''
-		positive_freqs = np.asarray([freq for freq in freqs if freq > 0.0], dtype=float,)
-		if positive_freqs.size == 0:
+		freqs, weights = positive_weighted_frequencies(freqs, weights,)
+		if freqs.size == 0:
 			return sp.Integer(1)
-		x_values = hc * positive_freqs / (kb * temp)
-		return sp.prod(1 / (1 - sp.exp(-x)) for x in x_values)
+		x_values = hc * freqs / (kb * temp)
+		return sp.prod((1 - sp.exp(-x)) ** (-w) for x, w in zip(x_values, weights))
 
 	@staticmethod
 	def qelec(species):
@@ -150,22 +179,25 @@ class Energy:
 		self.build()
 
 	def build(self):
-		print("\t... Generating entropic contribution ...")
+		print("\t... Generating entropic contribution ...", flush=True)
 		Entropy(self.model)
-		print("\t... Generating enthalpic contribution ...")
+		print("\t... Generating enthalpic contribution ...", flush=True)
 		Enthalpy(self.model)
-		print("\t... Generating Gibbs free energies ...")
+		print("\t... Generating Gibbs free energies ...", flush=True)
 		self.build_gibbs()
-		print("\t... Generating coverage interpolation ...")
+		print("\t... Generating coverage interpolation ...", flush=True)
 		Interpolation(self.model)
+		print("\t... Thermodynamic properties completed.", flush=True)
 		return self.model
 
 	def build_gibbs(self):
 		for species in self.model.species.values():
 			thermo = species.thermo
 			thermo.gibbs3d = thermo.enthalpy3d - temp * thermo.sentropy3d
-			thermo.gibbs2d = thermo.enthalpy2d - temp * thermo.sentropy2d
-
+			if species.kind.lower() == "molecule":
+				thermo.gibbs2d = (thermo.enthalpy2d - temp * thermo.sentropy2d)
+			else:
+				thermo.gibbs2d = sp.Integer(0)
 
 class Entropy:
 	''' Chorkendorff, I. & Niemantsverdriet, J. W. "Concepts of Modern Catalysis and Kinetics."
@@ -180,37 +212,35 @@ class Entropy:
 			thermo = species.thermo
 			kind = species.kind.lower()
 			thermo.selec = self.electronic_entropy(species)
+			# Common vibrational entropy.
+			thermo.svib3d = self.vibrational_entropy(species.frequencies, species.vibrational_weights,)
+			thermo.strans3d = sp.Integer(0)       # Initialise contributions.
+			thermo.strans2d = sp.Integer(0)
+			thermo.srot = sp.Integer(0)
+			thermo.svib2d = sp.Integer(0)
+			thermo.sentropy2d = sp.Integer(0)
 			if kind == "molecule":
-				thermo.strans3d = self.translational_entropy_3d(species)
-				thermo.strans2d = self.translational_entropy_2d(species)
-				thermo.srot = self.rotational_entropy(species)
-				thermo.svib3d = self.vibrational_entropy(species.frequencies)
-				thermo.svib2d = self.vibrational_entropy(species.frequencies_2d)
-			elif kind in {"surface", "adsorbate"}:
-				thermo.strans3d = sp.Integer(0)
-				thermo.strans2d = sp.Integer(0)
-				thermo.srot = sp.Integer(0)
-				thermo.svib3d = self.vibrational_entropy(species.frequencies)
-				thermo.svib2d = self.vibrational_entropy(species.frequencies_2d)
-			else:
-				raise ValueError(f"{species.name}: unknown species kind {species.kind}")
-			thermo.sentropy3d = thermo.strans3d + thermo.srot + thermo.svib3d + thermo.selec
-			thermo.sentropy2d = thermo.strans2d + thermo.srot + thermo.svib2d + thermo.selec
+				thermo.strans3d = (self.translational_entropy_3d(species))
+				thermo.strans2d = (self.translational_entropy_2d(species))
+				thermo.srot = (self.rotational_entropy(species))
+				thermo.svib2d = thermo.svib3d
+			elif kind not in {"surface", "adsorbate"}:
+				raise ValueError(f"{species.name}: unknown species kind {species.kind!r}")
+			thermo.sentropy3d = (thermo.strans3d + thermo.srot + thermo.svib3d + thermo.selec)
+			if kind == "molecule":
+				thermo.sentropy2d = (thermo.strans2d + thermo.srot + thermo.svib2d + thermo.selec)
 
 	@staticmethod
-	def positive_frequencies(freqs):
-		return np.asarray([freq for freq in freqs if freq > 0.0], dtype=float,)
-
-	@staticmethod
-	def vibrational_entropy(freqs):
+	def vibrational_entropy(freqs, weights=None):
 		'''re-Formulation from explicit derivatives::
 		 https://wiki.fysik.dtu.dk/ase/ase/thermochemistry/thermochemistry.html
 		 harmonic oscillator '''
-		freqs = Entropy.positive_frequencies(freqs)
+		freqs, weights = positive_weighted_frequencies(freqs, weights,)
 		if freqs.size == 0:
 			return sp.Integer(0)
 		x_values = hc * freqs / (kb * temp)
-		return kb * sp.Add(*[x / (sp.exp(x) - 1) - sp.log(1 - sp.exp(-x)) for x in x_values]) * JtoeV
+		return kb * sp.Add(*[w * (x * sp.exp(-x) / (1 - sp.exp(-x)) - sp.log(1 - sp.exp(-x)))
+							 for x, w in zip(x_values, weights)]) * JtoeV
 
 	@staticmethod
 	def translational_entropy_3d(species):
@@ -227,14 +257,18 @@ class Entropy:
 		 https://wiki.fysik.dtu.dk/ase/ase/thermochemistry/thermochemistry.html
 		 (Note that the translational component also includes components from the Stirling approximation)'''
 		q = species.thermo.qtrans2d
-		return kb * (sp.log(q) + 2) * JtoeV
+		return kb * (sp.log(q) + 1) * JtoeV
 
 	@staticmethod
 	def rotational_entropy(species):
 		'''re-Formulation from explicit derivatives::
 		https://wiki.fysik.dtu.dk/ase/ase/thermochemistry/thermochemistry.html'''
+		if not species.inertia:
+			return sp.Integer(0)
 		qrot = species.thermo.qrot
-		return kb * (sp.log(qrot) + 1) * JtoeV
+		if species.linear:
+			return (kb * (sp.log(qrot) + 1) * JtoeV)
+		return (kb * (sp.log(qrot) + sp.Rational(3, 2)) * JtoeV)
 
 	@staticmethod
 	def electronic_entropy(species):
@@ -258,43 +292,46 @@ class Enthalpy:
 	def build_species(self, species):
 		thermo = species.thermo
 		kind = species.kind.lower()
-		thermo.zpe3d = self.zero_point_energy(species.frequencies)
-		thermo.zpe2d = self.zero_point_energy(species.frequencies_2d)
-		thermo.cp3d = self.heat_capacity_3d(species)
+		freqs = species.frequencies
+		weights = species.vibrational_weights
+		thermo.zpe3d = self.zero_point_energy(freqs, weights,)	# Common vibrational contributions.
+		thermo.energy_zpe = (species.energy0 + thermo.zpe3d)
+		thermo.hvib3d = self.hvib(freqs, weights,)
+		thermo.zpe2d = sp.Integer(0)		# Initialise contributions.
+		thermo.hvib2d = sp.Integer(0)
+		thermo.htrans3d = sp.Integer(0)
+		thermo.htrans2d = sp.Integer(0)
+		thermo.hrot = sp.Integer(0)
+		thermo.hthermal2d = sp.Integer(0)
+		thermo.enthalpy2d = sp.Integer(0)
+		if kind == "molecule":
+			thermo.htrans3d = self.htrans3d()
+			thermo.htrans2d = self.htrans2d()
+			thermo.hrot = self.hrot(species)
+			thermo.zpe2d = thermo.zpe3d        # Shared internal vibrations.
+			thermo.hvib2d = thermo.hvib3d
+		thermo.cp3d = self.heat_capacity_3d(species)		# Heat capacities.
 		thermo.cp2d = self.heat_capacity_2d(species)
-		thermo.hthermal3d = self.hthermal3d(species)
-		thermo.hthermal2d = self.hthermal2d(species)
-		thermo.enthalpy3d = species.energy0 + thermo.zpe3d + thermo.hthermal3d
-		thermo.enthalpy2d = species.energy0 + thermo.zpe2d + thermo.hthermal2d
+		thermo.hthermal3d = (thermo.htrans3d + thermo.hrot + thermo.hvib3d)    # Total thermal contribution.
+		thermo.enthalpy3d = (species.energy0 + thermo.zpe3d + thermo.hthermal3d)
+		if kind == "molecule":    # 2D thermodynamics exclusively for molecules.
+			thermo.hthermal2d = (thermo.htrans2d + thermo.hrot + thermo.hvib2d)
+			thermo.enthalpy2d = (species.energy0 + thermo.zpe2d + thermo.hthermal2d)
 
 	@staticmethod
-	def zero_point_energy(freqs):
-		positive_freqs = np.asarray([freq for freq in freqs if freq > 0.0], dtype=float,)
-		if positive_freqs.size == 0:
+	def zero_point_energy(freqs, weights=None):
+		freqs, weights = positive_weighted_frequencies(freqs, weights,)
+		if freqs.size == 0:
 			return sp.Integer(0)
-		return (sp.Rational(1, 2) * hc * np.sum(positive_freqs) * JtoeV)
-
-	def hthermal3d(self, species):
-		kind = species.kind.lower()
-		if kind == "molecule":
-			return (self.htrans3d()	+ self.hrot(species) + self.hvib(species.frequencies))
-		if kind in {"surface", "adsorbate"}:
-			return self.hvib(species.frequencies)
-		return sp.Integer(0)
-
-	def hthermal2d(self, species):
-		kind = species.kind.lower()
-		if kind == "molecule":
-			return (self.htrans2d()	+ self.hrot(species) + self.hvib(species.frequencies_2d))
-		return sp.Integer(0)
+		return (sp.Rational(1, 2) * hc * np.dot(freqs, weights) * JtoeV)
 
 	@staticmethod
-	def hvib(freqs):
+	def hvib(freqs, weights=None):
+		freqs, weights = positive_weighted_frequencies(freqs, weights,)
 		total = sp.Integer(0)
-		for freq in freqs:
-			if freq > 0.0:
-				x = hc * freq / (kb * temp)
-				total += hc * freq * sp.exp(-x) / (1 - sp.exp(-x))
+		for freq, weight in zip(freqs, weights):
+			x = hc * freq / (kb * temp)
+			total += (weight * hc * freq * sp.exp(-x) / (1 - sp.exp(-x)))
 		return total * JtoeV
 
 	@staticmethod
@@ -303,10 +340,12 @@ class Enthalpy:
 
 	@staticmethod
 	def htrans2d():
-		return sp.Rational(3, 2) * kb * temp * JtoeV
+		return kb * temp * JtoeV
 
 	@staticmethod
 	def hrot(species):
+		if not species.inertia:
+			return sp.Integer(0)
 		if species.linear:
 			return kb * temp * JtoeV
 		return sp.Rational(3, 2) * kb * temp * JtoeV
@@ -319,35 +358,28 @@ class Enthalpy:
 		Later on to calculate H[T], Cp has to be integrated, which is very demanding in resources.
 		For that reason, it is done by steps'''
 		kind = species.kind.lower()
-		cp = sp.Integer(0)
+		cp = Enthalpy.vibrational_cp(species.frequencies, species.vibrational_weights,)
 		if kind == "molecule":
 			cp += Enthalpy.translational_cp_3d()
 			cp += Enthalpy.rotational_cp(species)
-			cp += Enthalpy.vibrational_cp(species.frequencies)
-		elif kind in {"surface", "adsorbate"}:
-			cp += Enthalpy.vibrational_cp(species.frequencies)
-		else:
-			raise ValueError(f"{species.name}: unknown species kind '{species.kind}'")
+		elif kind not in {"surface", "adsorbate"}:
+			raise ValueError(f"{species.name}: unknown species kind {species.kind!r}")
 		return cp
 
 	@staticmethod
 	def heat_capacity_2d(species):
 		'''Hans Kuhn, Horst-Dieter Försterling, David Hennessey Waldeck, "Principles of Physical Chemistry"
-		ISBN: 9780470089644, page 551 :: Cp=T*[dS/dT](N,P)
-		Also, Cp = Cp_trans + Cp_rot + Cp_vib
-		Later on to calculate H[T], Cp has to be integrated, which is very demanding in resources.
-		For that reason, it is done by steps'''
+			ISBN: 9780470089644, page 551 :: Cp=T*[dS/dT](N,P)  Also, Cp = Cp_trans + Cp_rot + Cp_vib
+			Later on to calculate H[T], Cp has to be integrated, which is very demanding in resources.
+			For that reason, it is done by steps
+			Heat capacity of a molecular species constrained to two-dimensional translation '''
 		kind = species.kind.lower()
-		cp = sp.Integer(0)
 		if kind == "molecule":
-			cp += Enthalpy.translational_cp_2d()
-			cp += Enthalpy.rotational_cp(species)
-			cp += Enthalpy.vibrational_cp(species.frequencies_2d)
+			return (species.thermo.cp3d - Enthalpy.translational_cp_3d() + Enthalpy.translational_cp_2d())
 		elif kind in {"surface", "adsorbate"}:
-			cp += Enthalpy.vibrational_cp(species.frequencies_2d)
+			return sp.Integer(0)
 		else:
-			raise ValueError(f"{species.name}: unknown species kind '{species.kind}'" )
-		return cp
+			raise ValueError(f"{species.name}: unknown species kind {species.kind!r}")
 
 	@staticmethod
 	def translational_cp_3d():
@@ -359,18 +391,19 @@ class Enthalpy:
 
 	@staticmethod
 	def rotational_cp(species):
+		if not species.inertia:
+			return sp.Integer(0)
 		if species.linear:
 			return kb * JtoeV
 		return sp.Rational(3, 2) * kb * JtoeV
 
 	@staticmethod
-	def vibrational_cp(freqs):
-		positive_freqs = np.asarray([freq for freq in freqs if freq > 0.0], dtype=float,)
-		if positive_freqs.size == 0:
+	def vibrational_cp(freqs, weights=None):
+		freqs, weights = positive_weighted_frequencies(freqs, weights,)
+		if freqs.size == 0:
 			return sp.Integer(0)
-		x_values = hc * positive_freqs / (kb * temp)
-		return kb * sp.Add(*[x**2 * sp.exp(x) / (sp.exp(x) - 1)**2 for x in x_values ]) * JtoeV
-
+		x_values = hc * freqs / (kb * temp)
+		return kb * sp.Add(*[w * x**2 * sp.exp(-x) / (1 - sp.exp(-x))**2 for x, w in zip(x_values, weights)]) * JtoeV
 
 class Interpolation:
 	def __init__(self, model):
@@ -379,12 +412,16 @@ class Interpolation:
 
 	def build(self):
 		for species in self.model.species.values():
+			#print(f"\t   Processing {species.name}: {len(species.coverage_model)} coverage points", flush=True,)
 			self.build_species(species)
+			print(f"\t\t   Completed {species.name}", flush=True)
 
 	def build_species(self, species):
 		thermo = species.thermo
+		thermo.coverage_rows.clear()
 		if not species.coverage_model:
 			thermo.energy0_theta = sp.sympify(species.energy0)
+			thermo.energy_zpe_theta = thermo.energy_zpe
 			thermo.q3d_theta = thermo.q3d
 			thermo.gibbs3d_theta = thermo.gibbs3d
 			return
@@ -394,24 +431,48 @@ class Interpolation:
 		gibbs3d_values = []
 		for point in points:
 			theta_values.append(point.coverage)
-			q3d, gibbs3d = self.build_point(species, point)
+			q3d, enthalpy, entropy, gibbs3d = self.build_point(species, point,)
 			q3d_values.append(q3d)
 			gibbs3d_values.append(gibbs3d)
+			thermo.coverage_rows.append((point.coverage, point.energy0,	q3d, enthalpy, entropy,	gibbs3d,))
 		thermo.energy0_theta = self.interpolate(theta_values, [point.energy0 for point in points])
-		thermo.q3d_theta = self.interpolate(theta_values, q3d_values)
+		thermo.energy_zpe_theta = self.interpolate(theta_values, [point.energy0 + Enthalpy.zero_point_energy(
+			point.frequencies, point.vibrational_weights,) for point in points],)
+		thermo.q3d_theta = sp.exp(self.interpolate(theta_values, [sp.log(q) for q in q3d_values], ))
 		thermo.gibbs3d_theta = self.interpolate(theta_values, gibbs3d_values)
 
 	@staticmethod
 	def build_point(species, point):
 		freqs = point.frequencies
-		q3d = species.thermo.qelec * PartitionFunctions.qvib(freqs)
-		enthalpy = (point.energy0 + Enthalpy.zero_point_energy(freqs) + Enthalpy.hvib(freqs))
-		entropy = (species.thermo.selec + Entropy.vibrational_entropy(freqs))
+		weights = point.vibrational_weights
+		q3d = (species.thermo.qelec * PartitionFunctions.qvib(freqs, weights))
+		enthalpy = (point.energy0 + Enthalpy.zero_point_energy(freqs, weights) + Enthalpy.hvib(freqs, weights))
+		entropy = (species.thermo.selec + Entropy.vibrational_entropy(freqs, weights))
 		gibbs = enthalpy - temp * entropy
-		return q3d, gibbs
+		return q3d, enthalpy, entropy, gibbs
 
 	@staticmethod
-	def interpolate(theta_values, values):
+	def interpolate(theta_values, values, degree=2):
+		"""Symbolic polynomial regression with numerical coverage weights."""
+		theta_values = np.asarray(theta_values, dtype=float)
+		if len(theta_values) != len(values):
+			raise ValueError("Inconsistent coverage and property arrays.")
+		if len(theta_values) == 0:
+			raise ValueError("No coverage points provided.")
+		if not np.all(np.isfinite(theta_values)):
+			raise ValueError("Non-finite coverage points.")
+		if len(np.unique(theta_values)) != len(theta_values):
+			raise ValueError("Duplicate coverage points.")
 		if len(theta_values) == 1:
-			return values[0]
-		return sp.interpolate(list(zip(theta_values, values)), cov,)
+			return sp.sympify(values[0])
+		degree = min(degree, len(theta_values) - 1)	# Reduce polynomial degree when insufficient data are available.
+		matrix = np.vander(theta_values, N=degree + 1, increasing=True,)	# Construct the Vandermonde matrix.
+		weights = np.linalg.pinv(matrix)	# Numerical least-squares weights.
+		coefficients = []	# Construct symbolic polynomial coefficients.
+		for row in weights:
+			coefficient = sp.Add(*(sp.Float(float(weight)) * sp.sympify(value) for weight, value in zip(row, values)))
+			coefficients.append(coefficient)
+		# Construct the symbolic coverage-dependent polynomial.
+		return sp.Add(*(coefficient * cov ** power for power, coefficient in enumerate(coefficients)))
+
+

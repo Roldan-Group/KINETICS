@@ -28,6 +28,7 @@ from Symbols_def import temp, h, kb, hc, JtoeV, constants, cov
 @dataclass(slots=True)
 class KineticProperties:
 	activation: sp.Expr | float = 0.0
+	activation_gibbs: sp.Expr | float = 0.0
 	sticky: sp.Expr | float = 1.0
 	arrhenius: sp.Expr | float = 1.0
 	ktunneling: sp.Expr | float = 1.0
@@ -62,6 +63,7 @@ def process_kinetics(model, process) -> KineticProperties:
 				process.kinetics = kin
 			else:
 				process.kinetics.activation = kin.activation
+				process.kinetics.activation_gibbs = kin.activation_gibbs
 				process.kinetics.sticky = kin.sticky
 				process.kinetics.arrhenius = kin.arrhenius
 				process.kinetics.ktunneling = kin.ktunneling
@@ -115,7 +117,8 @@ class RConstants:
 		for pid, process in self.model.processes.items():
 			kinetics = KineticProperties()
 			kinetics.activation = self.activation(process)
-			kinetics.reaction_energy = self.reaction_energy(process)
+			kinetics.activation_gibbs = (self.activation_gibbs(process))
+			kinetics.reaction_energy = (self.reaction_energy(process))
 			kinetics.arrhenius = self.arrhenius(process)
 			kinetics.ktunneling = self.tunneling(process)
 			if process.kind.upper() == "A":
@@ -152,7 +155,10 @@ class RConstants:
 		return self.coverage_property(name, "gibbs3d")
 
 	def gibbs2d(self, name):
-		return self.species(name).thermo.gibbs2d
+		species = self.species(name)
+		if not self.is_molecule(species):
+			raise ValueError(f"{name}: 2D Gibbs free energy is only defined for molecules.")
+		return species.thermo.gibbs2d
 
 	def q3d(self, name):
 		return self.coverage_property(name, "q3d")
@@ -163,13 +169,33 @@ class RConstants:
 			total += item.coefficient * self.gibbs3d(item.species)
 		return total
 
+	def energy_zpe(self, name):
+		return self.coverage_property(name, "energy_zpe")
+
+	def state_energy_zpe(self, items):
+		total = sp.Integer(0)
+		for item in items:
+			total += (item.coefficient * self.energy_zpe(item.species))
+		return total
+
 	def reaction_energy(self, process):
 		return self.state_gibbs3d(process.products) - self.state_gibbs3d(process.reactants)
 
 	def activation(self, process):
-		''' the activation energy in adsorption and desorption processes is considered as the difference between
-		a state in which the molecule has only two degrees of freedom (being the third degree the reaction coordinate)
-		and the reactants '''
+		"""  Electronic activation energy corrected for ZPE.  The activation barrier may depend on coverage,
+			but has no explicit temperature dependence (included in the pre-exponential of Arrhenius).
+			--> avoids double-counting contribution form the partition functions """
+		reactants_e = self.state_energy_zpe(process.reactants)
+		if process.ts:
+			ts_e = self.state_energy_zpe(process.ts)
+		elif process.kind.upper() == "A":	# Barrierless adsorption without explicit TS.
+			return sp.Integer(0)
+		else:        # Product-like approximation when no transition state is available.
+			ts_e = self.state_energy_zpe(process.products)
+		return ts_e - reactants_e
+
+	def activation_gibbs(self, process):
+		''' includes the partition functions '''
 		reactants_g = self.state_gibbs3d(process.reactants)
 		if process.ts:
 			ts_g = self.state_gibbs3d(process.ts)
@@ -189,7 +215,7 @@ class RConstants:
 		for item in items:
 			species = self.species(item.species)
 			if self.is_molecule(species):
-				total += item.coefficient * species.thermo.gibbs2d
+				total += (item.coefficient * self.gibbs2d(item.species))
 			else:
 				total += item.coefficient * self.gibbs3d(item.species)
 		return total
@@ -201,35 +227,36 @@ class RConstants:
 		return total
 
 	def sticky(self, process, activation):
-		''' the sticky coefficient is evaluate as the reduction of degrees of freedom, i.e. from a 3D free molecule
-		to a 2D trapped molecule moving parallel to the surface (being the third degree the reaction coordinate) '''
 		qr = self.state_q3d(process.reactants)
 		if process.ts:
 			qts = self.state_q3d(process.ts)
-			return qts / qr
-		qts = sp.Integer(1)
-		for item in process.reactants:
-			species = self.species(item.species)
-			if self.is_molecule(species):
-				qts *= self.adsorption_qts(species, item.coefficient, activation,)
-			else:
-				qts *= self.q3d(item.species) ** item.coefficient
-		return qts / qr
+		else:
+			qts = sp.Integer(1)
+			for item in process.reactants:
+				species = self.species(item.species)
+				if self.is_molecule(species):
+					qts *= self.adsorption_qts(species, item.coefficient, activation,)
+				else:
+					qts *= (self.q3d(item.species) ** item.coefficient)
+		return sp.Min(sp.Integer(1), (qts / qr) * sp.exp( -activation / (kb * temp * JtoeV)),)
 
 	def adsorption_qts(self, species, coefficient, activation):
+		''' The vibrational partition function is shared, but translational and rotational degrees of freedom are
+		progressively restricted.  '''
 		thermo = species.thermo
+		qinternal = (thermo.qrot * thermo.qelec * thermo.qvib3d)
 		expr1 = thermo.q3d ** coefficient
-		expr2 = (thermo.qrot * thermo.qelec * thermo.qtrans3d * thermo.qvib2d) ** coefficient
-		expr3 = (thermo.qrot * thermo.qelec * thermo.qtrans2d * thermo.qvib2d) ** coefficient
-		expr4 = (thermo.qrot * thermo.qelec * thermo.qvib2d) ** coefficient
-		expr5 = (thermo.qelec * thermo.qvib2d) ** coefficient
-		w1 = 1 - self.smooth_step(activation, 0.01, 0.01)
-		w2 = self.smooth_step(activation, 0.01, 0.01) * (1 - self.smooth_step(activation, 0.25, 0.02))
-		w3 = self.smooth_step(activation, 0.25, 0.02) * (1 - self.smooth_step(activation, 0.70, 0.05))
-		w4 = self.smooth_step(activation, 0.70, 0.05) * (1 - self.smooth_step(activation, 1.00, 0.05))
-		w5 = self.smooth_step(activation, 1.00, 0.05)
-		return (w1 * expr1 + w2 * expr2 + w3 * expr3 + w4 * expr4 + w5 * expr5 *
-						   sp.exp(-activation / (kb * temp * JtoeV)))
+		expr2 = thermo.q2d ** coefficient
+		expr3 = qinternal ** coefficient
+		expr4 = (thermo.qelec * thermo.qvib3d) ** coefficient
+		s1 = self.smooth_step(activation, 0.25, 0.02)
+		s2 = self.smooth_step(activation, 0.70, 0.05)
+		s3 = self.smooth_step(activation, 1.00, 0.05)
+		w1 = 1 - s1
+		w2 = s1 * (1 - s2)
+		w3 = s1 * s2 * (1 - s3)
+		w4 = s1 * s2 * s3
+		return (w1 * expr1 + w2 * expr2 + w3 * expr3 + w4 * expr4)
 
 	@staticmethod
 	def smooth_step(x, x0, width):
@@ -274,8 +301,11 @@ class RConstants:
 		correction = sp.Integer(1)
 		for item in process.ts:
 			species = self.species(item.species)
-			if hasattr(species, "ifreq") and species.ifreq is not None:
-				correction *= (1 + sp.Rational(1, 24) * (hc * species.ifreq / (2 * sp.pi * kb * temp)) ** 2)
+			imaginary_frequencies = [abs(float(freq)) for freq in species.frequencies if freq < 0.0]
+			if not imaginary_frequencies:
+				continue
+			ifreq = max(imaginary_frequencies)	# Dominant imaginary frequency
+			correction *= (1 + sp.Rational(1, 24) * (hc * ifreq / (kb * temp))**2)
 		return correction
 
 

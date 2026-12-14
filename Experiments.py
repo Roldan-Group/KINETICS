@@ -48,7 +48,9 @@ class ExperimentResults:
 	tpr: list[TPRResult] = field(default_factory=list)
 
 def safe_exp(x):
-	return np.exp(np.clip(x, -200, 200))
+	with np.errstate(over="raise", under="ignore", invalid="raise",):
+		return np.exp(x)
+	#return np.exp(np.clip(x, -200, 200))
 
 def kind(species) -> str:
 	return str(species.kind).lower()
@@ -316,8 +318,8 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 		#print(f"  Starting {method} at T={arguments[0]:g} K...", flush=True,)
 		try:
 			trial = solve_ivp(method=method,  **integration_options,)
-		except SolverWorkLimit as err:
-			print(f" WARNING: {method} abandoned at T={arguments[0]:g} K.\tReason: {err}", flush=True,)
+		except (SolverWorkLimit, FloatingPointError, OverflowError, ValueError,) as err:
+			print(f"WARNING: {method} abandoned at T={arguments[0]:g} K.\n  {type(err).__name__}: {err}",flush=True,)
 			continue
 		if trial.success:
 			sol = trial
@@ -858,8 +860,8 @@ class TPR:
 			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies,)
 							   if not np.isfinite(occupancy)]
 			raise ValueError(f"One or more adsorbates have non-finite nsites: {invalid_species}.")
-		if np.any(site_occupancies <= 0.0):
-			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies,) if occupancy <= 0.0]
+		if np.any(site_occupancies < 0.0):
+			invalid_species = [name for name, occupancy in zip(adsorbates, site_occupancies) if occupancy < 0.0]
 			raise ValueError(f"Adsorbate site occupancies must be non-negative. Invalid species: {invalid_species}.")
 		initial_adsorbate = adsorbates[ads_idx]
 		y0 = np.zeros(n_adsorbates, dtype=float,)
@@ -974,7 +976,7 @@ class TPR:
 		integration_options = {"fun": ode_rhs, "t_span": time_span, "y0": y0, "t_eval": times, "jac": ode_jacobian,
 							   "rtol": 1.0e-5, "atol": absolute_tolerances, "max_step": maximum_time_step,}
 
-		# BDF and Radau will estimate their Jacobians from ode_rhs.
+		# BDF, Radau and LSODA use the supplied analytical Jacobian.
 		solution = None
 		attempted_methods: list[dict[str, Any]] = []
 		selected_method: str | None = None
@@ -1129,6 +1131,10 @@ class TPR:
 						raise ValueError(f"Gas-rate function for {gas!r} returned "
 										 f"{value_array.size} values at one temperature; expected one scalar.")
 					rates[index] = float(value_array[0])
+			invalid = ~np.isfinite(rates)
+			if np.any(invalid):
+				print(f"WARNING: Non-finite TPR rates for {gas} at temperatures:\n{temperatures[invalid]}",	flush=True,)
+				rates[invalid] = np.nan
 			rates = np.nan_to_num(rates, nan=0.0, posinf=0.0, neginf=0.0,)
 			# TPD/TPR spectra represent gas production. Negative
 			# values correspond to gas consumption and are discarded.

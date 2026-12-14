@@ -23,7 +23,7 @@ from matplotlib import cm, colors
 from scipy.signal import find_peaks
 from scipy.interpolate import PchipInterpolator
 
-from Symbols_def import vext, ph, temp, cov, constants, chem_label
+from Symbols_def import (vext, ph, temp, cov, constants, chem_label, hc, JtoeV,)
 
 
 
@@ -290,6 +290,8 @@ class ThermodynamicsReporter:
 			self.plot_gibbs(species, species_dir)
 			self.plot_ir_spectrum(species, species_dir)
 			self.plot_coverage_energy(species, species_dir)
+			self.write_coverage_properties(species, species_dir)
+			self.write_vibrational_weights(species,	species_dir,)
 
 	def species_dir(self, species):
 		path = self.root / species.name
@@ -325,34 +327,102 @@ class ThermodynamicsReporter:
 			rows.append(row)
 		return rows
 
-	def write_table(self, filename, header, rows, title=None):
-		Writer.write(filename=filename, header=header, rows=rows, title=title,)
+	def condition_header(self, species) -> list[str]:
+		"""Generate the conditions associated with a thermodynamic report."""
+		conditions = self.model.conditions
+		lines = []
+		def add(label, value):
+			lines.append(f"{label:<23s} = {value}")
+		def scan_text(scan, unit=""):
+			if scan is None:
+				return "Not specified"
+			values = scan.values()
+			if not values:
+				return "Not specified"
+			if len(values) == 1:
+				return f"{values[0]:g} {unit}".strip()
+			return (f"{values[0]:g} - {values[-1]:g} {unit} "
+					f"(step = {scan.step:g} {unit})").strip()
+		add("SYSTEM", species.name)
+		add("TYPE", species.kind)
+		kind = species.kind.lower()
+		if kind in {"surface", "adsorbate"}:
+			add("Site identity", species.sites)
+			surface = next((item for item in self.model.species.values() if item.kind.lower() == "surface"
+							and item.sites == species.sites), None,)
+			maxsites = getattr(surface, "maxsites", None)
+			if maxsites is not None:
+				add("Maximum sites", maxsites)
+			if kind == "adsorbate":
+				dft_sites = getattr(species, "dft_sites", None)
+				if dft_sites is not None:
+					add("DFT occupied sites", f"{dft_sites:g}")
+					if maxsites is not None and maxsites > 0:
+						theta_dft = dft_sites / maxsites
+						add("DFT coverage", f"{theta_dft:.6f} ML")
+				add("Initial population", f"{species.coverage0:.6f} ML")
+				if species.nsites is not None:
+					add("Footprint", f"{species.nsites:g}")
+				if species.coverage_model:
+					coverages = [point.coverage	for point in species.coverage_model]
+					add("Coverage model", "Yes")
+					add("DFT coverage points", len(coverages))
+					add("DFT coverage range", f"{min(coverages):.6f} - {max(coverages):.6f} ML")
+				else:
+					add("Coverage model", "No")
+			add("Reference", "Parent DFT configuration")
+		elif kind == "molecule":
+			add("Initial pressure", f"{species.pressure0:.6e} Pa")
+		return lines
+
+	def write_table(self, species, filename, header, rows, title=None):
+		"""Write thermodynamic data with calculation conditions."""
+		lines = []
+		if title:
+			lines.append(title)
+		lines.extend(self.condition_header(species))
+		lines.append("")
+		full_title = "\n# ".join(lines)
+		Writer.write(filename=filename, header=header, rows=rows, title=full_title,)
 
 	def write_partition_functions(self, species, species_dir):
-		fields = ["qtrans3d", "qrot", "qelec", "qvib3d", "q3d", "qtrans2d", "qvib2d", "q2d"]
-		self.write_table(species_dir / "Partition_functions.dat", ["Temperature(K)", *fields],
+		if species.kind.lower() == "molecule":
+			fields = ["qtrans3d", "qrot", "qelec", "qvib3d", "q3d", "qtrans2d", "qvib2d", "q2d",]
+		else:
+			fields = ["qelec", "qvib3d", "q3d"]
+		self.write_table(species, species_dir / "Partition_functions.dat", ["Temperature(K)", *fields],
 						 self.table_rows(species, fields),  title=f"Partition functions for {species.name}",)
 
 	def write_entropy(self, species, species_dir):
-		fields = ["strans3d", "srot", "selec", "svib3d", "sentropy3d", "strans2d", "svib2d", "sentropy2d",]
-		self.write_table(species_dir / "Entropy.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
-						 title=f"Entropy contributions for {species.name}",)
+		if species.kind.lower() == "molecule":
+			fields = ["strans3d", "srot", "selec", "svib3d", "sentropy3d", "strans2d", "svib2d", "sentropy2d",]
+		else:
+			fields = ["selec", "svib3d", "sentropy3d"]
+		self.write_table(species, species_dir / "Entropy.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
+						 title=f"Entropy contributions for {species.name} [eV/K]",)
 
 	def write_enthalpy(self, species, species_dir):
-		fields = ["zpe3d", "htrans3d", "hvib3d", "hrot", "hthermal3d", "enthalpy3d",
-				  "zpe2d", "htrans2d", "hvib2d", "hthermal2d", "enthalpy2d",]
-		self.write_table(species_dir / "Enthalpy.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
-						 title=f"Enthalpy contributions for {species.name}",)
+		if species.kind.lower() == "molecule":
+			fields = ["zpe3d", "htrans3d", "hvib3d", "hrot", "hthermal3d", "enthalpy3d", "zpe2d", "htrans2d", "hvib2d",
+					  "hthermal2d", "enthalpy2d",]
+		else:
+			fields = ["zpe3d", "hvib3d", "hthermal3d", "enthalpy3d",]
+		self.write_table(species, species_dir / "Enthalpy.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
+						 title=f"Enthalpy contributions for {species.name} [eV]",)
 
 	def write_heat_capacity(self, species, species_dir):
-		fields = ["cp3d", "cp2d",]
-		self.write_table(species_dir / "Heat_capacity.dat", ["Temperature(K)", *fields],
-						 self.table_rows(species, fields), title=f"Heat capacity for {species.name}",)
+		fields = ["cp3d"]
+		if species.kind.lower() == "molecule":
+			fields.append("cp2d")
+		self.write_table(species, species_dir / "Heat_capacity.dat", ["Temperature(K)", *fields],
+						 self.table_rows(species, fields), title=f"Heat capacity for {species.name} [eV/K]",)
 
 	def write_gibbs(self, species, species_dir):
-		fields = ["gibbs3d", "gibbs2d",]
-		self.write_table(species_dir / "Gibbs.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
-						 title=f"Gibbs free energy for {species.name}",)
+		fields = ["gibbs3d"]
+		if species.kind.lower() == "molecule":
+			fields.append("gibbs2d")
+		self.write_table(species, species_dir / "Gibbs.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
+						 title=f"Gibbs free energy for {species.name} [eV]",)
 
 	def write_ir_spectrum(self, species, species_dir):
 		"""Write calculated vibrational frequencies and IR intensities."""
@@ -372,9 +442,49 @@ class ThermodynamicsReporter:
 			return
 		output_file = species_dir / "IR_spectrum.dat"
 		with open(output_file, "w") as output:
+			output.write(f"# IR spectrum for {species.name}\n")
+			for line in self.condition_header(species):
+				output.write(f"# {line}\n")
+			output.write("#\n")
 			output.write("# Wavenumber(cm^-1)\tIR_intensity(a.u.)\n")
 			for frequency, intensity in zip(frequencies, intensities,):
 				output.write(f"{frequency:15.3f}\t{intensity:15.3e}\n")
+
+	def write_vibrational_weights(self, species, species_dir):
+		frequencies = np.asarray(species.frequencies, dtype=float,)
+		weights = np.asarray(species.vibrational_weights, dtype=float,)
+		if frequencies.size == 0:
+			return
+		if frequencies.shape != weights.shape:
+			raise ValueError(f"{species.name}: Inconsistent vibrational weights.")
+		# Only positive frequencies contribute to harmonic vibrational thermodynamics.
+		active_weights = np.where(frequencies > 0.0, weights, 0.0,)
+		hc_ev = float((hc * JtoeV).subs(constants))
+		zpe = (0.5 * hc_ev * np.maximum(frequencies, 0.0) * active_weights)
+		modes = np.arange(1, len(frequencies) + 1)
+		data = np.column_stack([modes, frequencies, weights, active_weights, zpe,])
+		header = "\n".join([f"SYSTEM = {species.name}",	f"TYPE = {species.kind}",
+		                    f"Effective vibrational modes = {np.sum(active_weights):.6f}",
+		                    f"Total weighted ZPE = {np.sum(zpe):.8f} eV",
+		                    "Mode Frequency(cm^-1) Weight Thermodynamic_weight ZPE(eV)",])
+		np.savetxt(species_dir / "Vibrational_weights.dat",	data, fmt=["%5d", "%14.4f", "%12.8f", "%12.8f",	"%14.8e",],
+		           header=header,)
+		# Plot real vibrational modes
+		valid = frequencies > 0.0
+		if not np.any(valid):
+			return
+		fig, ax = plt.subplots(figsize=(8, 5))
+		ax.vlines(frequencies[valid], 0.0, active_weights[valid], color="black", linewidth=0.8, alpha=0.55,)
+		ax.scatter(frequencies[valid],active_weights[valid], c=active_weights[valid], cmap="viridis", vmin=0.0,
+		           vmax=1.0, edgecolors="black", linewidths=0.4, s=30,)
+		ax.set_xlabel(r"Wavenumber (cm$^{-1}$)", fontsize=16,)
+		ax.set_ylabel("Vibrational weight",	fontsize=16,)
+		ax.set_title(species.name, fontsize=16,)
+		ax.set_ylim(-0.05, 1.05)
+		ax.tick_params(labelsize=14)
+		fig.tight_layout()
+		fig.savefig(species_dir / "Vibrational_weights.svg", dpi=300, transparent=True,)
+		plt.close(fig)
 
 	def plot_fields(self, species, species_dir, fields, filename, ylabel):
 		temperatures = np.asarray(self.temperatures(), dtype=float)
@@ -424,15 +534,36 @@ class ThermodynamicsReporter:
 			raise ValueError(f"SYSTEM = {species.name}: Non-finite electronic energies.")
 		if species.thermo.energy0_theta is None:        # Use the interpolation generated by Thermodynamics.
 			return
+
 		energy_expr = sp.sympify(species.thermo.energy0_theta)
 		energy_ref = float(energy_expr.subs(cov, 0))        # Reference electronic energy at zero coverage
+
+		# Identify whether the zero-coverage reference was supplied.
+		if np.any(coverages == 0.0):
+			reference_source = ("Coverage regression evaluated at 0 ML")
+		else:
+			reference_source = ("Coverage regression extrapolated to 0 ML")
+
+		# Write absolute and relative electronic energies.
+		header = "\n".join([f"SYSTEM = {species.name}",	f"TYPE = {species.kind}", f"Site identity = {species.sites}",
+							f"Reference electronic energy = {energy_ref:.12e} eV",
+							f"Reference source = {reference_source}", "Coverage(ML) E0(eV) E0-E0ref(eV)",])
+		np.savetxt(species_dir / "E0_coverage.dat",	np.column_stack((coverages,	energies, energies - energy_ref,)),
+				   fmt="%.12e",	header=header,)
 		energies = energies - energy_ref
 		fig, ax = plt.subplots(figsize=(8, 6), clear=True)
 		if len(coverages) > 1:
 			energy_func = sp.lambdify(cov, energy_expr - energy_ref, "numpy",)
-			theta_grid = np.linspace(coverages.min(), coverages.max(), 500,)
+			theta_grid = np.linspace(0.0, 1.0, 500,)
 			energy_grid = np.broadcast_to(energy_func(theta_grid), theta_grid.shape,)
-			ax.plot(theta_grid, energy_grid, color=icolour[0], linestyle=iliner[0], linewidth=2)
+			theta_min = coverages.min()
+			theta_max = coverages.max()
+			inside = ((theta_grid >= theta_min)	& (theta_grid <= theta_max))		# Interpolation and extrapolation regions.
+			below = theta_grid < theta_min
+			above = theta_grid > theta_max
+			ax.plot(theta_grid[inside],	energy_grid[inside], color=icolour[0], linestyle="-", linewidth=1,) # label="Interpolation",
+			ax.plot(theta_grid[below], energy_grid[below], color=icolour[0], linestyle="--", linewidth=0.5,) # label="Extrapolation",
+			ax.plot(theta_grid[above], energy_grid[above], color=icolour[0], linestyle="--", linewidth=0.5,)
 		ax.scatter(coverages, energies, color=icolour[0], edgecolors="black", s=65, zorder=3)
 		ax.axhline(y=0.0, color="black", linestyle=":", linewidth=0.5, alpha=0.7,)
 		ax.tick_params(labelsize=16)
@@ -443,6 +574,122 @@ class ThermodynamicsReporter:
 		fig.tight_layout()
 		fig.savefig(species_dir / "E0_coverage.svg", dpi=300, transparent=True,)
 		plt.close(fig)
+
+	@staticmethod
+	def interpolate_coverage(theta, values, theta_grid, degree=2, logarithmic=False):
+		"""Evaluate a polynomial regression over the coverage grid."""
+		theta = np.asarray(theta, dtype=float)
+		values = np.asarray(values, dtype=float)
+		theta_grid = np.asarray(theta_grid, dtype=float)
+		if len(theta) != len(values):
+			raise ValueError("Inconsistent interpolation arrays.")
+		if len(theta) == 0:
+			raise ValueError("No coverage points available.")
+		if not np.all(np.isfinite(theta)):
+			raise ValueError("Non-finite coverage points.")
+		if not np.all(np.isfinite(values)):
+			raise ValueError("Non-finite property values.")
+		if len(np.unique(theta)) != len(theta):
+			raise ValueError("Duplicate coverage points.")
+		if logarithmic:
+			if np.any(values <= 0.0):
+				raise ValueError("Logarithmic regression requires positive values.")
+		if len(theta) == 1:
+			return np.full_like(theta_grid, values[0], dtype=float)
+		degree = min(degree, len(theta) - 1)
+		if logarithmic:
+			values = np.log(values)
+		# Use the same least-squares procedure as Thermodynamics.py.
+		matrix = np.vander(theta, N=degree + 1,	increasing=True,)
+		coefficients = np.linalg.pinv(matrix) @ values
+		result = np.polynomial.polynomial.polyval(theta_grid, coefficients,)
+		if logarithmic:
+			result = np.exp(result)
+		return result
+
+	def write_coverage_properties(self, species, species_dir):
+		"""Write and plot coverage-dependent thermodynamic properties."""
+		points = species.thermo.coverage_rows
+		if not points:
+			return
+		print(f"\tWriting coverage properties for {species.name}", flush=True,)
+		theta = np.asarray([p[0] for p in points], dtype=float)		# Coverage and temperature grids.
+		temperatures = np.asarray(self.temperatures(), dtype=float)
+		reference_temperature = 298.15  # K
+		if not temperatures.size or not np.all(np.isfinite(temperatures) & (temperatures > 0.0)):
+			raise ValueError(f"{species.name}: Invalid temperature scan.")
+		data = np.empty((4, len(temperatures), len(points)), dtype=float,)		# Dimensions: property, temperature, coverage.
+		h_reference = np.empty(len(points), dtype=float)
+		# Evaluate thermodynamic properties at each DFT coverage.
+		for j, (_, _, q, enthalpy, entropy, gibbs) in enumerate(points):
+			expressions = [sp.sympify(expr).xreplace(constants)	for expr in (q, enthalpy, entropy, gibbs)]
+			func = sp.lambdify(temp, expressions, modules="numpy", cse=True,)
+			for k, values in enumerate(func(temperatures)):
+				data[k, :, j] = values
+			h_reference[j] = float(func(reference_temperature)[1])			# Reference enthalpy at the same coverage.
+		if not np.all(np.isfinite(data)):
+			raise ValueError(f"{species.name}: Non-finite thermodynamic properties.")
+		if not np.all(np.isfinite(h_reference)):
+			raise ValueError(f"{species.name}: Non-finite reference enthalpy.")
+		Q, H, S, G = data
+		H298 = np.broadcast_to(h_reference, H.shape)		# Reference enthalpy and relative thermodynamic properties.
+		H_relative = H - H298
+		G_relative = G - H298
+		# Thermodynamic consistency check.
+		if not np.allclose(G_relative, H_relative - temperatures[:, None] * S,rtol=1.0e-8, atol=1.0e-9,):
+			raise ValueError(f"{species.name}: Inconsistent Gibbs free energy.")
+		# Property definitions:  filename, axis label, columns, table arrays, plotted array.
+		properties = [("Enthalpy", r"$H(T)-H_{298.15}$ (eV)", "H(eV) H298(eV) H-H298(eV)", [H, H298, H_relative],
+					   H_relative,),
+					  ("Entropy", r"Entropy, $S$ (eV/K)", "S(eV/K)", [S], S,),
+					  ("Gibbs",	r"$G(T)-H_{298.15}$ (eV)", "G(eV) H298(eV) G-H298(eV)", [G, H298, G_relative],
+					   G_relative,),
+					  ("Partition_functions", r"Partition function, $Q$", "Q", [Q],	Q,),]
+		# Conditions common to all coverage-dependent files.
+		header = "\n".join([f"SYSTEM = {species.name}",	f"TYPE = {species.kind}", f"Site identity = {species.sites}",
+							"Coverage = supplied DFT configurations (ML)", f"DFT coverage points = {len(theta)}",])+"\n"
+		# Plot up to six representative temperatures.
+		indices = np.linspace(0, len(temperatures) - 1,	min(6, len(temperatures)), dtype=int,)
+
+		# Full coverage range.
+		theta_grid = np.linspace(0.0, 1.0, 500)
+		theta_min = theta.min()
+		theta_max = theta.max()
+		inside = ((theta_grid >= theta_min)	& (theta_grid <= theta_max))
+		below = theta_grid < theta_min
+		above = theta_grid > theta_max
+		for name, label, columns, arrays, values in properties:
+			stem = name + "_coverage"
+			# Assemble table for every temperature and coverage.
+			rows = np.column_stack((np.repeat(temperatures, len(theta)), np.tile(theta, len(temperatures)),
+									*[array.ravel() for array in arrays],))
+			file_header = header
+			if name in {"Enthalpy", "Gibbs"}:
+				file_header += (f"Reference temperature = {reference_temperature:.2f} K\n"
+								"Reference enthalpy evaluated at each coverage\n")
+			np.savetxt(species_dir / f"{stem}.dat",	rows, fmt="%.12e",
+					   header=(file_header + f"Temperature(K) Coverage(ML) {columns}"),)
+			fig, ax = plt.subplots(figsize=(8, 6), clear=True)			# Generate coverage-dependent plot.
+			for n, i in enumerate(indices):
+				colour = icolour[n % len(icolour)]
+				values_grid = self.interpolate_coverage(theta, values[i], theta_grid, logarithmic=(name == "Partition_functions"),)
+				ax.plot(theta_grid[inside],	values_grid[inside], color=colour, linestyle="-", linewidth=1,
+						label=f"{temperatures[i]:g} K",)			# Interpolated region.
+				ax.plot(theta_grid[below], values_grid[below], color=colour, linestyle="--", linewidth=0.5,)	# Extrapolation below the supplied coverage range.
+				ax.plot(theta_grid[above], values_grid[above], color=colour, linestyle="--", linewidth=0.5,)		# Extrapolation above the supplied coverage range.
+				ax.scatter(theta, values[i], color=colour, edgecolors="black", s=45, zorder=3,)	# Original DFT configurations.
+			if name in {"Enthalpy", "Gibbs"}:
+				ax.axhline(y=0.0, color="black", linestyle=":", linewidth=0.5, alpha=0.7,)
+			ax.set_xlabel(r"Coverage, $\theta$ (ML)", fontsize=18)
+			ax.set_ylabel(label, fontsize=18)
+			ax.set_title(species.name, fontsize=18)
+			ax.tick_params(labelsize=16)
+			ax.ticklabel_format(axis="y", useOffset=False)
+			ax.set_xlim(0.0, 1.0)
+			ax.legend(fontsize=16, frameon=False)
+			fig.tight_layout()
+			fig.savefig(species_dir / f"{stem}.svg", dpi=300, transparent=True,)
+			plt.close(fig)
 
 	def plot_ir_spectrum(self, species, species_dir, *, freq_min=500.0, freq_max=4500.0, points=5000, sigma=8.0,):
 		"""Plot the intrinsic IR spectrum of one species."""
@@ -697,10 +944,11 @@ class KineticsReporter:
 					 rows=self.kinetic_rows(fields), title="Rate constat distributions at initial coverage",)
 
 	def write_reaction_energies(self):
-		fields = ["activation", "reaction_energy",]
+		fields = ["activation", "activation_gibbs", "reaction_energy",]
 		Writer.write(filename=self.root / "Reaction_energies.dat",
-					 header=["Temperature(K)", "Process", "Kind", "activation_energy(eV)", "reaction_energy(eV)",],
-					 rows=self.kinetic_rows(fields), title="Reaction free energies at initial coverage",)
+					 header=["Temperature(K)", "Process", "Kind", "Ea_E0+ZPE(eV)", "Ga_activation(eV)", "Gr_reaction(eV)",],
+					 rows=self.kinetic_rows(fields), title=("Electronic activation barriers and "
+					                                       "Gibbs energies at initial coverage",))
 
 	@staticmethod
 	def _coefficient_for(items, species_name: str) -> float:
@@ -820,7 +1068,7 @@ class KineticsReporter:
 
 	def plot_activation_energies(self):
 		self.plot_process_field(field="activation", filename="Activation_energies",
-								ylabel="Activation energy, $G_{A}$ $(eV)$", logy=False,)
+								ylabel=r"Activation energy, $\Delta E^\ddagger$ $(eV)$", logy=False,)
 
 	def plot_reaction_energies(self):
 		self.plot_process_field(field="reaction_energy", filename="Reaction_energies",
@@ -916,7 +1164,7 @@ class DiagnosticsReporter:
 							 "Steady-state net rates",  "Net rate, $R_{N}^{SS}$ $(s^{-1})$", logy=True,)
 		self.plot_table_bars(diagnostics.average_net_rates, self.net_rates_root / "Average_net_rates.svg",
 							 "Average net rates", "Average net rate, $R_{N}^{Av}$ $(s^{-1})$", logy=True,)
-
+		self.plot_apparent_activation_energy()
 		self.plot_table_bars(diagnostics.equilibrium_control, self.drc_root / "Equilibrium_control.svg",
 							 "Equilibrium control", "DEC",)
 		self.plot_control_tables(diagnostics.degree_of_rate_control, self.drc_root / "Degree_of_rate_control", ylabel="DRC")
@@ -928,6 +1176,54 @@ class DiagnosticsReporter:
 		self.plot_tpr_spectra()
 		self.plot_ir_spectra3d()
 		self.plot_isothermal_species()
+
+	def plot_apparent_activation_energy(self):
+		table = (self.model.diagnostics.apparent_activation_energy)
+		if table is None or not table.rows:
+			return
+		folder = self.root / "APPARENT_ACTIVATION"
+		folder.mkdir(parents=True, exist_ok=True)
+		metadata = table.metadata
+		data = np.asarray(table.rows, dtype=float)
+		temperatures = data[:, 0]
+		rates = data[:, 1]
+		inverse_T = data[:, 2]
+		ln_rate = data[:, 3]
+		ln_rate_fit = data[:, 4]
+		Ea = metadata["Ea_eV"]
+		Ea_kJmol = metadata["Ea_kJmol"]
+		r_squared = metadata["R2"]
+		self.write_table_result(table, folder / "Arrhenius.dat",)        # Write Arrhenius data
+		fig, ax = plt.subplots(figsize=(6, 5))        # Generate Arrhenius plot
+		order = np.argsort(inverse_T)
+		ax.scatter(inverse_T, ln_rate, color="black", s=22, zorder=2,)
+		ax.plot(inverse_T[order], ln_rate_fit[order], color="black", linewidth=1,
+				label=(rf"$E_{{app}}$ = {Ea:.3f} eV"  f"\n({Ea_kJmol:.1f} kJ/mol)" "\n" rf"$R^2$ = {r_squared:.4f}"),)
+		ax.set_xlabel(r"$1000/T$ (K$^{-1}$)")
+		ax.set_ylabel(r"$\ln(r_{\mathrm{overall}})$")
+		ax.set_title("Overall steady-state Arrhenius plot")
+		ax.legend(frameon=False)
+		ax.grid(alpha=0.15, linewidth=0.4)
+		fig.tight_layout()
+		fig.savefig(folder / "Arrhenius.svg", bbox_inches="tight",)
+		plt.close(fig)
+
+		with open(folder / "Summary.txt", "w") as fh:        # Write summary
+			fh.write("Overall apparent activation energy\n")
+			fh.write("Fixed-pressure surface steady state\n\n")
+			fh.write(f"Ea = {Ea:.6f} eV\n")
+			fh.write(f"Ea = {Ea_kJmol:.4f} kJ/mol\n")
+			fh.write(f"R2 = {r_squared:.6f}\n")
+			fh.write(f"Temperature range = {metadata['Tmin']:g}–{metadata['Tmax']:g} K\n")
+			fh.write(f"Temperature points = {len(data)}\n")
+			fh.write(f"Rejected temperatures = {metadata['rejected_temperatures']}\n")
+			fh.write("\nGas pressures (Pa):\n")
+			for name, pressure in (metadata["gas_pressures"].items()):
+				fh.write(f"  {name}: {pressure:.6e}\n")
+			fh.write("\nOverall reaction stoichiometry:\n")
+			for name, coefficient in (metadata["stoichiometry"].items()):
+				if coefficient != 0.0:
+					fh.write(f"  {name}: {coefficient:+g}\n")
 
 	def write_control_tables(self, tables, directory):  # WITH several tables
 		if not tables:

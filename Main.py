@@ -28,15 +28,16 @@ from Symbols_def import kb, temp
 class SpeciesType(str, Enum):
 	molecule = "Molecule"
 	surface = "Surface"
-	adsrobate = "Adsorbate"
+	adsorbate = "Adsorbate"
 	ts = "TransitionState"
 	unknown = "Unknown"
 
 @dataclass
-class CoveragePoint:    # defines the coverage
+class CoveragePoint:
 	coverage: float
 	energy0: float = 0.0
 	frequencies: list[float] = field(default_factory=list)
+	vibrational_weights: list[float] = field(default_factory=list)
 
 @dataclass
 class Species:      # SYSTEMS in the reaction (not in coverage)
@@ -44,8 +45,8 @@ class Species:      # SYSTEMS in the reaction (not in coverage)
 	energy0: float = 0.0
 	kind: str = SpeciesType.unknown.value
 	frequencies: list[float] = field(default_factory=list)
+	vibrational_weights: list[float] = field(default_factory=list)
 	ir_intensities: list[float] = field(default_factory=list)
-	frequencies_2d: list[float] = field(default_factory=list)
 	degeneracy: int = 1
 	mass: float | None = None
 	symmetry_factor: float = 1.0
@@ -72,6 +73,7 @@ class SpeciesCoefficient:   # reaction stoichiometry
 @dataclass(slots=True)
 class KineticProperties:
 	activation: sp.Expr | float = 0.0
+	activation_gibbs: sp.Expr | float = 0.0
 	sticky: sp.Expr | float = 1.0
 	arrhenius: sp.Expr | float = 1.0
 	ktunneling: sp.Expr | float = 1.0
@@ -228,6 +230,24 @@ def parse_process(line: str, number: int) -> Process:
 		raise ValueError(f"Cannot parse process:\n{line}")
 	return Process(id=number, kind=kind, reactants=reactants, ts=ts, products=products,)
 
+def validate_vibrational_weights(frequencies: list[float], weights: list[float], *, label: str,) -> list[float]:
+	"""   Validate vibrational weights and assign unit weights when they are not explicitly provided.    """
+	if not all(math.isfinite(freq) for freq in frequencies):
+		raise ValueError(f"{label}: Non-finite vibrational frequencies.")
+	if not weights:
+		return [1.0] * len(frequencies)
+	if len(weights) != len(frequencies):
+		raise ValueError(f"{label}: Inconsistent vibrational data.\n  Frequencies = {len(frequencies)}\n"
+						 f"  Weights     = {len(weights)}")
+	for i, weight in enumerate(weights):
+		if not math.isfinite(weight):
+			raise ValueError(f"{label}: Non-finite vibrational weight for mode {i + 1}.")
+		if not 0.0 <= weight <= 1.0:
+			raise ValueError(f"{label}: Invalid vibrational weight {weight} for mode {i + 1}. "
+							 "Expected a value between 0 and 1.")
+	return list(weights)
+
+
 def parse_system(lines, i):
 	name = lines[i].split("=", 1)[1].strip()
 	species = Species(name=name)
@@ -248,13 +268,21 @@ def parse_system(lines, i):
 					i += 1
 					continue
 				key, value = split_keyword(coverage_line)
-				if key != "POINT":
+				if key == "POINT":
+					fields = value.split()
+					if len(fields) < 2:
+						raise ValueError(f"{species.name}: POINT requires coverage and electronic energy.")
+					species.coverage_model.append(CoveragePoint(coverage=float(fields[0]), energy0=float(fields[1]),
+																frequencies=[float(x) for x in fields[2:]],))
+				elif key == "WEIGHTS3D":
+					if not species.coverage_model:
+						raise ValueError(f"{species.name}: WEIGHTS3D must follow a POINT definition.")
+					point = species.coverage_model[-1]
+					if point.vibrational_weights:
+						raise ValueError(f"{species.name}: Duplicate weights at coverage {point.coverage:g} ML.")
+					point.vibrational_weights = [float(x) for x in value.split()]
+				else:
 					raise ValueError(f"{species.name}: unexpected keyword {key!r} in MODEL_COVERAGE.")
-				fields = value.split()
-				if len(fields) < 2:
-					raise ValueError(f"{species.name}: POINT requires coverage and electronic energy.")
-				species.coverage_model.append(CoveragePoint(coverage=float(fields[0]), energy0=float(fields[1]),
-															frequencies=[float(x) for x in fields[2:]],))
 				i += 1
 			else:
 				raise ValueError(f"{species.name}: missing END_MODEL_COVERAGE.")
@@ -270,10 +298,10 @@ def parse_system(lines, i):
 				species.degeneracy = int(value)
 			elif key == "FREQ":
 				species.frequencies = [float(x) for x in value.split()]
+			elif key == "VIBWEIGHTS":
+				species.vibrational_weights = [float(x) for x in value.split()]
 			elif key == "IRINTENSITY":
 				species.ir_intensities = [float(x) for x in value.split()]
-			elif key == "FREQ2D":
-				species.frequencies_2d = [float(x) for x in value.split()]
 			elif key == "MASS":
 				species.mass = float(value)
 			elif key == "SYMFACTOR":
@@ -317,6 +345,11 @@ def parse_system(lines, i):
 				else:
 					raise ValueError(f"{species.name}: invalid ISITES definition: {value}")
 		i += 1
+	species.vibrational_weights = validate_vibrational_weights(species.frequencies, species.vibrational_weights,
+															   label=species.name,)
+	for point in species.coverage_model:
+		point.vibrational_weights = validate_vibrational_weights(point.frequencies, point.vibrational_weights,
+																 label=f"{species.name}, coverage={point.coverage:g} ML",)
 	if species.coverage_model or footprint is not None:    # Preserve the occupancy of the reference DFT configuration.
 		species.dft_sites = species.nsites
 	if footprint is not None:    # Assign the kinetic site occupancy.
@@ -473,9 +506,12 @@ def main():
 	print(f"\t{time.time() - start:.3f} seconds")
 
 	result, start = run_stage("Building partition functions", PartitionFunctions, model)
-	ThermodynamicsReporter(model, output_dir="./").write_and_plot()
+	#ThermodynamicsReporter(model, output_dir="./").write_and_plot()
 	timing(start)
 	result, start = run_stage("Building thermodynamics", Energy, model)
+	#ThermodynamicsReporter(model, output_dir="./").write_and_plot()
+	timing(start)
+	start = time.time()
 	ThermodynamicsReporter(model, output_dir="./").write_and_plot()
 	timing(start)
 	result, start = run_stage("Building rate constants", RConstants, model)

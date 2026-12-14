@@ -13,6 +13,7 @@
 '''
 
 from __future__ import annotations
+from ase.data import covalent_radii
 import sys
 import re
 import numpy as np
@@ -20,10 +21,8 @@ import sympy as sp
 from dataclasses import dataclass, field
 from collections import defaultdict, Counter
 from pathlib import Path
-from ase import Atoms
 from ase.io import read
 from ase.io import vasp
-from Symbols_def import kb, temp
 
 
 # --- Dataclasses
@@ -58,7 +57,7 @@ class SystemDefinition:
 	freqpath: str | None = None
 	energy: float | None = None   # thermochemistry
 	frequencies: list[float] = field(default_factory=list)    # vibrational data
-	frequencies_2d: list[float] = field(default_factory=list)
+	vibrational_weights: list[float] = field(default_factory=list)
 	ir_intensities: list[float] = field(default_factory=list)    # IR data
 	degeneracy: int = 1
 	symfactor: float | None = None
@@ -344,46 +343,74 @@ class VaspReader(BaseReader):
 			result.append(DisplacedGeometry(positions=geom, dipole=dip))
 		return result
 
-	def read_frequencies(self, freqfile):
-		freq = []
-		with open(freqfile) as fh:
+	def read_normal_modes(self, freqfile):
+		with open(freqfile, errors="ignore") as fh:
 			lines = fh.readlines()
-		nline = 0
-		while nline < len(lines):
-			words = lines[nline].split()
-			nline += 1
-			if len(words) >7 and words[1] == "f" and "cm-1" in words:
-				freq.append(float(words[7]))
-			elif len(words) >7 and words[1] == "f/i=" and "cm-1" in words:
-				if float(words[6]) < 200:
-					freq.append(float(words[6]))
-				else:
-					freq.append(-float(words[6]))
-		#freq.sort(reverse=True)    # Not sorted, making sure these are align with the intensities
-		return freq
-
-	def read_eigenvectors(self, outcar):
-		with open(outcar, errors="ignore") as fh:
-			lines = fh.readlines()
+		frequencies = []
 		eigenvectors = []
+		pattern = re.compile(r"^\s*\d+\s+f(?:/i)?\s*=.*?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)\s+cm-1")
+		active = False
 		i = 0
 		while i < len(lines):
 			line = lines[i]
-			if ("cm-1" in line and ("f" in line or "f/i" in line)):
-				vec = []
-				i += 2
-				while i < len(lines):
-					words = lines[i].split()
-					if len(words) < 6:
-						break
-					try:
-						vec.extend([float(words[-3]), float(words[-2]), float(words[-1]),])
-					except ValueError:
-						break
-					i += 1
-				eigenvectors.append(np.asarray(vec))
+			if "Eigenvectors after division" in line:        # Exclude the Cartesian displacement block
+				if active:
+					break
+				i += 1
+				continue
+			if ("Eigenvectors and eigenvalues of the dynamical matrix") in line:    # Read the mass-weighted dynamical matrix
+				if active and frequencies:
+					break
+				active = True
+				i += 1
+				continue
+			if not active:
+				i += 1
+				continue
+			match = pattern.search(line)
+			if match is None:
+				i += 1
+				continue
+			frequency = abs(float(match.group(1)))
+			if "f/i" in line:
+				frequency = -frequency
+			vector = []
 			i += 1
-		return np.asarray(eigenvectors)
+			while i < len(lines):	# Skip the coordinate header
+				words = lines[i].split()
+				if words[-3:] == ["dx", "dy", "dz"]:
+					i += 1
+					break
+				if pattern.search(lines[i]):
+					raise ValueError("Missing eigenvector coordinate header.")
+				i += 1
+			while i < len(lines):	# Read atomic displacements
+				words = lines[i].split()
+				if len(words) != 6:
+					break
+				try:
+					vector.extend([	float(words[-3]), float(words[-2]),	float(words[-1]),])
+				except ValueError:
+					break
+				i += 1
+			if not vector:
+				raise ValueError("Empty vibrational eigenvector.")
+			frequencies.append(frequency)
+			eigenvectors.append(vector)
+		if not frequencies:
+			return [], np.empty((0, 0))
+		dimensions = {len(vector) for vector in eigenvectors}
+		if len(dimensions) != 1:
+			raise ValueError("Inconsistent eigenvector dimensions.")
+		return (frequencies, np.asarray(eigenvectors, dtype=float),)
+
+	def read_frequencies(self, freqfile):
+		frequencies, _ = self.read_normal_modes(freqfile)
+		return frequencies
+
+	def read_eigenvectors(self, freqfile):
+		_, eigenvectors = self.read_normal_modes(freqfile)
+		return eigenvectors
 
 	def read_displacement_step(self, outcar):
 		with open(outcar, errors="ignore") as fh:
@@ -458,6 +485,14 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 		for freq in system.frequencies:
 			fh.write(f" {freq:.1f}")
 		fh.write("\t# cm^-1\n")
+	if system.vibrational_weights:
+		if len(system.vibrational_weights) != len(system.frequencies):
+			raise ValueError(f"{system.name}: Inconsistent vibrational weights.")
+		if not np.allclose(system.vibrational_weights, 1.0, rtol=0.0, atol=1e-8):
+			fh.write(" VIBWEIGHTS =")
+			for weight in system.vibrational_weights:
+				fh.write(f" {weight:.8f}")
+			fh.write("\n")
 	if system.ir_intensities:
 		fh.write(" IRINTENSITY =")
 		for i in system.ir_intensities:
@@ -466,13 +501,6 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 	if system.degeneracy is not None:
 		fh.write(f" DEGENERATION = {system.degeneracy}\n")
 	if system.system_type == "Molecule":    # ONLY for Molecules
-		if len(system.frequencies_2d) > 0:
-			fh.write(" FREQ2D =")
-			for freq in system.frequencies_2d:
-				fh.write(f" {freq:.1f}")
-			fh.write("\t# cm^-1\n")
-		else:
-			fh.write(" FREQ2D = 0.0\t# no 2D freqs\n")
 		if system.symfactor:
 			fh.write(f" SYMFACTOR = {system.symfactor:g}\n")
 		if system.mass:
@@ -540,6 +568,15 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 			for freq in cov_system.frequencies:
 				fh.write(f" {freq:.3f}")
 			fh.write("\n")
+			weights = cov_system.vibrational_weights
+			if weights:
+				if len(weights) != len(cov_system.frequencies):
+					raise ValueError(f"{cov_name}: Inconsistent vibrational weights.")
+				if not np.allclose(weights, 1.0, rtol=0.0, atol=1e-8):
+					fh.write("  WEIGHTS3D =")
+					for weight in weights:
+						fh.write(f" {weight:.8f}")
+					fh.write("\n")
 		fh.write(" END_MODEL_COVERAGE\n")
 	fh.write("END\n\n")
 
@@ -616,15 +653,16 @@ def molecular_data(atoms, tol=1e-3):
 		idx = symbols.index(el)
 		masses.append(atoms[idx].mass)
 		natoms.append(n)
-	if len(atoms) < 3:
-		linear = 'yes'
+	linear = 'yes'
 	pos = atoms.get_positions()
 	r0 = pos[1] - pos[0]
 	for i in range(2, len(pos)):
 		ri = pos[i] - pos[0]
 		if np.linalg.norm(np.cross(r0, ri)) > tol:
 			linear = 'no'
-	inertia = atoms.get_moments_of_inertia() * 1.66053906660e-47    # in kg m^2
+	molecule = atoms.copy()
+	molecule.set_pbc(False)    # Calculate the inertia tensor of an isolated molecule.
+	inertia = molecule.get_moments_of_inertia() * 1.66053906660e-47    # in kg m^2
 	return masses, natoms, linear, inertia.tolist()
 
 def surface_area(atoms, maxsites: int = 1):
@@ -720,19 +758,210 @@ def compute_ir_intensities(freqfile, reader, eigenvectors):
 	intens = ir_intensities(dmu_dx, eigenvectors)
 	return intens
 
-def get_frequencies_2d(frequencies, eigenvectors, threshold=0.25):
-	""" Classify modes according to their displacement direction.
-	threshold:     fraction of displacement in x/y required to be considered 2D. """
-	frequencies_2d = []
-	for i in range(min(len(frequencies), len(eigenvectors))):
-		freq = float(frequencies[i])
-		mode = np.asarray(eigenvectors[i]).reshape(-1, 3)
-		xy = np.sum(mode[:, 0]**2 + mode[:, 1]**2)
-		z  = np.sum(mode[:, 2]**2)
-		frac_xy = xy / (xy + z)
-		if frac_xy > threshold:
-			frequencies_2d.append(freq)
-	return frequencies_2d
+def identify_mobile_atoms(eigenvectors, tolerance=1.0e-8):
+	"""Identify atoms displaced during the frequency calculation."""
+	modes = np.asarray(eigenvectors, dtype=float)
+	if modes.size == 0:
+		return np.asarray([], dtype=int)
+	modes = modes.reshape(len(modes), -1, 3)
+	displacement = np.linalg.norm(modes, axis=2)
+	maximum_displacement = np.max(displacement, axis=0)
+	return np.flatnonzero(maximum_displacement > tolerance)
+
+
+def identify_molecular_fragments(atoms, eigenvectors, *, scale=1.15, tolerance=1.0e-8,):
+	"""Identify connected molecular fragments among displaced atoms.
+	scale determines how permissive the connectivity criterion d_i+d_j	"""
+	mobile = identify_mobile_atoms(eigenvectors, tolerance=tolerance,)
+	if len(mobile) == 0:
+		return []
+	modes = np.asarray(eigenvectors, dtype=float)
+	if modes.reshape(len(modes), -1, 3).shape[1] != len(atoms):
+		raise ValueError("Eigenvectors and atomic geometry have different dimensions.")
+	atomic_numbers = atoms.get_atomic_numbers()    # Covalent radii of the displaced atoms.
+	radii = covalent_radii[atomic_numbers[mobile]]
+	distances = atoms.get_all_distances(mic=True)    # Distances with periodic boundary conditions.
+	distances = distances[np.ix_(mobile, mobile)]
+	cutoff = scale * (radii[:, None] + radii[None, :])    # Maximum distance for covalent connectivity.
+	connectivity = ((distances <= cutoff) & (distances > tolerance))
+	np.fill_diagonal(connectivity, False)
+	fragments = []    # Identify connected components.
+	visited = set()
+	for i in range(len(mobile)):
+		if i in visited:
+			continue
+		component = []
+		stack = [i]
+		while stack:
+			current = stack.pop()
+			if current in visited:
+				continue
+			visited.add(current)
+			component.append(current)
+			neighbours = np.flatnonzero(connectivity[current])
+			stack.extend(int(j) for j in neighbours if j not in visited)
+		fragments.append(np.sort(mobile[component]))
+	return fragments
+
+def orthonormal_basis(vectors, tolerance=1.0e-10):
+	"""Construct an orthonormal basis and determine its rank."""
+	matrix = np.asarray(vectors, dtype=float).T
+	if matrix.size == 0:
+		return np.empty((matrix.shape[0], 0))
+	norms = np.linalg.norm(matrix, axis=0)	# Normalise columns before determining their linear independence.
+	valid = norms > tolerance
+	matrix = matrix[:, valid]
+	if matrix.shape[1] == 0:
+		return np.empty((matrix.shape[0], 0))
+	matrix /= norms[valid]
+	U, singular_values, _ = np.linalg.svd(matrix, full_matrices=False,)
+	rank = np.count_nonzero(singular_values > tolerance * singular_values[0])
+	return U[:, :rank]
+
+def unwrap_molecular_fragment(atoms, atom_indices, *, scale=1.15, tolerance=1.0e-8,):
+	"""   Reconstruct a connected molecular fragment across periodic boundaries using covalent connectivity
+		and minimum-image displacement vectors.  """
+	atom_indices = np.asarray(atom_indices, dtype=int,)
+	positions = np.asarray(atoms.get_positions(), dtype=float,)
+	if len(atom_indices) <= 1:
+		return positions[atom_indices].copy()
+	if not np.any(atoms.get_pbc()):
+		return positions[atom_indices].copy()
+	atomic_numbers = atoms.get_atomic_numbers()
+	radii = covalent_radii[atomic_numbers[atom_indices]]
+	distances = atoms.get_all_distances(mic=True)
+	distances = distances[np.ix_(atom_indices, atom_indices)]
+	cutoff = scale * (radii[:, None] + radii[None, :])
+	connectivity = ((distances <= cutoff) & (distances > tolerance))
+	np.fill_diagonal(connectivity, False,)
+	reconstructed = np.zeros((len(atom_indices), 3), dtype=float,)
+	reconstructed[0] = positions[atom_indices[0]]
+	visited = {0}
+	stack = [0]
+	while stack:
+		i = stack.pop()
+		neighbours = np.flatnonzero(connectivity[i])
+		for j in neighbours:
+			j = int(j)
+			if j in visited:
+				continue
+			displacement = atoms.get_distance(int(atom_indices[i]), int(atom_indices[j]), mic=True, vector=True,)
+			reconstructed[j] = (reconstructed[i] + displacement)
+			visited.add(j)
+			stack.append(j)
+	if len(visited) != len(atom_indices):
+		raise ValueError("Cannot reconstruct molecular fragment: the selected atoms are not connected.")
+	return reconstructed
+
+def rigid_body_basis(atoms, atom_indices=None):
+	"""Construct mass-weighted translation and rotation bases."""
+	natoms = len(atoms)
+	if atom_indices is None:
+		atom_indices = np.arange(natoms, dtype=int)
+	atom_indices = np.asarray(atom_indices, dtype=int)
+	if atom_indices.size == 0:
+		raise ValueError("No atoms selected for mode projection.")
+	if np.any(atom_indices < 0) or np.any(atom_indices >= natoms):
+		raise ValueError("Invalid atom indices.")
+	if len(np.unique(atom_indices)) != len(atom_indices):
+		raise ValueError("Duplicate atom indices.")
+	masses = np.asarray(atoms.get_masses(), dtype=float)
+	positions = np.asarray(atoms.get_positions(), dtype=float)
+	fragment_masses = masses[atom_indices]
+	fragment_positions = unwrap_molecular_fragment(atoms, atom_indices,)
+	# Centre of mass of the selected molecular fragment.
+	centre_of_mass = np.average(fragment_positions,	axis=0,	weights=fragment_masses,)
+	relative_positions = fragment_positions - centre_of_mass
+	sqrt_masses = np.sqrt(fragment_masses)
+	translations = []
+	rotations = []
+	for axis in np.eye(3):
+		vector = np.zeros((natoms, 3), dtype=float)
+		vector[atom_indices] = (sqrt_masses[:, None] * axis[None, :])
+		translations.append(vector.ravel())
+		vector = np.zeros((natoms, 3), dtype=float)
+		vector[atom_indices] = (sqrt_masses[:, None] * np.cross(axis, relative_positions))
+		rotations.append(vector.ravel())
+	translation_basis = orthonormal_basis(translations)
+	# Remove any numerical translational contribution from the rotational vectors.
+	rotation_matrix = np.asarray(rotations).T
+	rotation_matrix -= (translation_basis @ (translation_basis.T @ rotation_matrix))
+	rotation_basis = orthonormal_basis(rotation_matrix.T)
+	return translation_basis, rotation_basis
+
+def project_normal_modes(atoms, eigenvectors, atom_indices=None, mass_weighted=True,):
+	"""Calculate translational, rotational and remaining mode weights."""
+	natoms = len(atoms)
+	modes = np.asarray(eigenvectors, dtype=float)
+	if modes.size == 0:
+		raise ValueError("No eigenvectors available.")
+	if modes.ndim == 1:
+		modes = modes[None, :]
+	modes = modes.reshape(len(modes), -1)
+	if modes.shape[1] != 3 * natoms:
+		raise ValueError(f"Eigenvector dimension = {modes.shape[1]}, expected {3 * natoms}. "
+						 "Check the atom mapping in the frequency calculation.")
+	if not mass_weighted:
+		sqrt_masses = np.repeat(np.sqrt(atoms.get_masses()), 3)
+		modes = modes * sqrt_masses[None, :]
+	norms = np.linalg.norm(modes, axis=1)
+	if np.any(norms <= 0.0):
+		raise ValueError("Zero-norm vibrational eigenvector.")
+	modes = modes / norms[:, None]
+	translation_basis, rotation_basis = rigid_body_basis(atoms,	atom_indices=atom_indices,)
+	if atom_indices is None:	# Obtain mobile atom indices.
+		atom_indices = np.arange(natoms, dtype=int)
+	atom_indices = np.asarray(atom_indices, dtype=int)
+	masses = np.asarray(atoms.get_masses(), dtype=float)	# Atomic masses.
+	fragment_masses = masses[atom_indices]
+	total_mass = np.sum(fragment_masses)
+	directional_basis = np.zeros((3 * natoms, 3), dtype=float)	# Directional mass-weighted translation basis.
+	for axis in range(3):
+		directional_basis[3 * atom_indices + axis, axis] = (np.sqrt(fragment_masses / total_mass))
+	directional_weights = (modes @ directional_basis)**2# Separate translational projections.
+	translation_x = directional_weights[:, 0]
+	translation_y = directional_weights[:, 1]
+	translation_z = directional_weights[:, 2]
+	translation_weights = np.sum(directional_weights, axis=1,)
+	rotation_weights = np.sum((modes @ rotation_basis)**2,	axis=1,)
+	external_weights = np.clip(translation_weights + rotation_weights, 0.0, 1.0,)
+	internal_weights = 1.0 - external_weights
+	return {"translation": translation_weights,
+			"translation_x": translation_x, "translation_y": translation_y, "translation_z": translation_z,
+			"rotation": rotation_weights, "external": external_weights, "internal": internal_weights,
+			"rank": (translation_basis.shape[1]  + rotation_basis.shape[1]),}
+
+def adsorbate_vibrational_weights(atoms, frequencies, eigenvectors, fragments=None, *, mass_weighted=True,):
+	""" Calculate vibrational weights for systems containing molecular and atomic adsorbates. Atomic adsorbate
+	vibrations are retained. Molecular rigid-body contributions are removed from the 3D vibrational weights.  """
+	frequencies = np.asarray(frequencies, dtype=float,)
+	eigenvectors = np.asarray(eigenvectors, dtype=float,)
+	nmodes = len(frequencies)
+	if nmodes == 0:
+		return np.ones(0)
+	if len(eigenvectors) != nmodes:
+		raise ValueError("Frequencies and eigenvectors have different lengths.")
+	if fragments is None:
+		fragments = identify_molecular_fragments(atoms, eigenvectors,)
+	external_weights = np.zeros(nmodes, dtype=float,)
+	for indices in fragments:
+		indices = np.asarray(indices, dtype=int,)
+		if len(indices) < 2:		# Atomic adsorbates retain all vibrations.
+			continue
+		projections = project_normal_modes(atoms, eigenvectors,	atom_indices=indices, mass_weighted=mass_weighted,)
+		external_weights += projections["external"]
+	weights = np.clip(1.0 - external_weights, 0.0, 1.0,)
+	return weights
+
+def print_mode_projections(name, frequencies, projections):
+	"""Print the rigid-body character of each normal mode."""
+	print(f"\nVibrational analysis for {name}", flush=True)
+	print(f"{'Mode':>5s} {'Frequency':>12s} {'Translation':>12s} {'Rotation':>12s} {'External':>12s} {'Internal':>12s}")
+	for i, frequency in enumerate(frequencies):
+		print(f"{i + 1:5d} {frequency:12.3f} {projections['translation'][i]:12.6f} {projections['rotation'][i]:12.6f} "
+			  f"{projections['external'][i]:12.6f} {projections['internal'][i]:12.6f}")
+	print(f"\nExpected external modes = {projections['rank']}\nSum of external weights = "
+		  f"{np.sum(projections['external']):.6f}",	flush=True,)
 
 # --- Main
 def main(inputfile):
@@ -740,37 +969,72 @@ def main(inputfile):
 	for system in model.systems:
 		if system.syspath is None:
 			continue
-		reader = get_reader(system.syspath)
+		reader = get_reader(system.syspath)		 # Read geometry, energies and frequencies
+		if not isinstance(reader, VaspReader):
+			raise NotImplementedError(f"{system.name}: Eigenvector-based vibrational "
+									  "weighting is currently implemented for VASP only.")
 		atoms = reader.read_system(system.syspath)
 		system.energy = atoms.get_total_energy()
 		freqfile = system.freqpath or system.syspath
 
-		frequencies = reader.read_frequencies(freqfile)
-		eigenvectors = reader.read_eigenvectors(freqfile)
-		if reader.has_dipoles(freqfile):
-			ir_intensities = compute_ir_intensities(freqfile, reader, eigenvectors,)
-		else:
-			ir_intensities = []
+		frequencies, eigenvectors = reader.read_normal_modes(freqfile)
+		if frequencies:
+			if eigenvectors.shape != (len(frequencies), 3 * len(atoms)):
+				raise ValueError(f"{system.name}: Inconsistent frequency/eigenvector dimensions.")
+		ir_intensities = []
+		if frequencies and reader.has_dipoles(freqfile):
+			# Convert mass-weighted eigenvectors
+			# into Cartesian normal-coordinate displacements.
+			sqrt_masses = np.repeat(np.sqrt(atoms.get_masses()), 3)
+			norms = np.linalg.norm(eigenvectors, axis=1)
+			if np.any(norms <= 0.0):
+				raise ValueError(f"{system.name}: Zero-norm eigenvector.")
+			normalised_modes = (eigenvectors / norms[:, None])
+			cartesian_modes = (normalised_modes / sqrt_masses[None, :])
+			ir_intensities = compute_ir_intensities(freqfile,  reader, cartesian_modes,)
+		elif frequencies:
 			print(f"WARNING: No dipole information found for SYSTEM = {system.name}\n         FREQPATH = {freqfile}\n"
-				  f"         IR intensities will not be calculated.", file=sys.stderr,  flush=True,)
+				  "         IR intensities will not be calculated.", file=sys.stderr, flush=True,)
 
-		if system.system_type == "Molecule":
+		if system.system_type == "Molecule":	# Molecular vibrational analysis
 			masses, natoms, system.linear, system.inertia = molecular_data(atoms)
-			system.mass = sum([masses[i] * natoms[i] for i in range(len(natoms))]) * 1.6605e-27   # kg}
-			if system.linear == 'yes':
-				nfreq = 3 * sum(natoms) - 5
+			system.mass = sum(atoms.get_masses()) * 1.66053906660e-27
+			if len(atoms) == 1 and len(frequencies) == 0:
+				system.frequencies = []
+				system.vibrational_weights = [1.0 for _ in system.frequencies]
+				system.ir_intensities = []
+				continue
+			if len(frequencies) != 3 * len(atoms):
+				raise ValueError(f"{system.name}: Expected {3 * len(atoms)} normal modes, got {len(frequencies)}.")
+			if len(frequencies) != len(eigenvectors):
+				raise ValueError(f"{system.name}: Found {len(frequencies)} frequencies but {len(eigenvectors)} eigenvectors.")
+			projections = project_normal_modes(atoms, eigenvectors, mass_weighted=True,)
+			n_external = projections["rank"]
+			# Select the modes with the largest rigid-body character.
+			external_indices = np.argsort(projections["external"])[::-1][:n_external]
+			keep = np.ones(len(frequencies), dtype=bool)
+			keep[external_indices] = False
+			frequencies_array = np.asarray(frequencies, dtype=float)
+			system.frequencies = frequencies_array[keep].tolist()
+			if len(ir_intensities) == len(frequencies):
+				system.ir_intensities = normalize_ir(np.asarray(ir_intensities)[keep])
 			else:
-				nfreq = 3 * sum(natoms) - 6
-			system.frequencies = frequencies[:nfreq]
-			system.ir_intensities = normalize_ir(ir_intensities[:nfreq])
-			system.frequencies_2d = get_frequencies_2d(frequencies, eigenvectors[:nfreq])
+				system.ir_intensities = []
+			system.vibrational_weights = [1.0 for _ in system.frequencies]
+			#print(f"\n  SYSTEM = {system.name}\n  External modes  = {n_external}"
+			#	  f"\n  Internal modes  = {np.count_nonzero(keep)}", flush=True,)
 		else:
+			system.frequencies = frequencies
+			system.ir_intensities = normalize_ir(ir_intensities)
 			if system.system_type == "Surface":
 				maxsites = (system.maxsites if system.maxsites is not None else 1)
 				system.area = surface_area(atoms, maxsites)
-			system.frequencies = frequencies
-			system.ir_intensities = normalize_ir(ir_intensities)
-
+				system.vibrational_weights = [1.0 for _ in system.frequencies]
+			if system.system_type == "Adsorbate":	# Molecular connectivity and projections
+				fragments = identify_molecular_fragments(atoms,	eigenvectors,)
+				weights = adsorbate_vibrational_weights(atoms=atoms, frequencies=frequencies, eigenvectors=eigenvectors,
+														fragments=fragments, mass_weighted=True,)
+				system.vibrational_weights = weights.tolist()
 	output = inputfile + ".mk.in"
 	write_mk(output, model)
 	print(f"Wrote {output}")
