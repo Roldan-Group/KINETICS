@@ -851,64 +851,35 @@ class KineticsReporter:
 		return f"{value} "
 
 	def write_overall_stoichiometry(self) -> Path | None:
-		"""  Write the overall gas-phase reaction stored in model.equations.overall_stoichiometry.
-			Negative coefficients are reactants and positive coefficients are products.
-			Adsorbates and bare surfaces must cancel from a valid overall reaction.     """
-		equations = getattr(self.model, "equations", None,)
-		if equations is None:
-			print("WARNING: model.equations is unavailable; Overall_Reaction.dat was not written.", flush=True,)
+		names = self.dynamic_species_names()
+		reactions = self.model.equations.overall_reactions
+		if not reactions:
 			return None
-		overall = list(getattr(equations, "overall_stoichiometry", [],))
-		species_names = self.dynamic_species_names()
-		if not overall:
-			print("WARNING: no overall stoichiometry is available. Run REquations(model) before KineticsReporter.",
-				  flush=True,)
-			return None
-		if len(overall) != len(species_names):
-			raise ValueError(f"Overall-stoichiometry/species alignment failure: {len(overall)} coefficients but "
-							 f"{len(species_names)} dynamic species.")
-		coefficients = [sp.nsimplify(value) for value in overall]
-		adsorbed_residuals: list[tuple[str, sp.Expr]] = []
-		molecular_coefficients: list[tuple[str, sp.Expr]] = []
-		for name, coefficient in zip(species_names, coefficients,):
-			if coefficient == 0:
-				continue
-			species_kind = str(self.model.species[name].kind).lower()
-			if species_kind == "molecule":
-				molecular_coefficients.append((name, coefficient,))
-			else:
-				adsorbed_residuals.append((name, coefficient,))
-		if adsorbed_residuals:
-			residual_text = ", ".join(f"{name}={coefficient}" for name, coefficient in adsorbed_residuals)
-			raise ValueError("The calculated overall reaction does not eliminate all adsorbed intermediates: "
-							 f"{residual_text}.")
-		if not molecular_coefficients:
-			print("WARNING: the stored null-space solution produces no non-zero molecular reaction. The selected"
-				  "null-space vector probably represents cancellation of a forward and reverse elementary process.",
-				  flush=True,)
-			return None
-		reactants = [(name, -coefficient,) for name, coefficient in molecular_coefficients if coefficient < 0]
-		products = [(name, coefficient,) for name, coefficient in molecular_coefficients if coefficient > 0]
-		if not reactants or not products:
-			raise ValueError("The overall stoichiometric vector does not contain both molecular reactants and "
-							 f"molecular products: {molecular_coefficients}.")
-		reactant_text = " + ".join(self.format_stoichiometric_number(coefficient) + name
-								   for name, coefficient in reactants)
-		product_text = " + ".join(self.format_stoichiometric_number(coefficient) + name
-								  for name, coefficient in products)
-		reaction_text = (f"{reactant_text} --> {product_text}")
-		directory = self.root
-		directory.mkdir(parents=True, exist_ok=True,)
-		filename = (directory / "Overall_Reaction.dat")
-		with open(filename, "w", encoding="utf-8",) as handle:
-			handle.write("# Overall stoichiometry of the kinetic model\n")
-			handle.write("# Negative coefficients: reactants\n# Positive coefficients: products\n")
-			handle.write("# Adsorbed intermediates and surface sites must cancel.\n\n")
-			handle.write(reaction_text + "\n\n")
-			handle.write("# Complete dynamic-species vector\n# Species  Coefficient\n")
-			for name, coefficient in zip(species_names, coefficients,):
-				handle.write(f"{name:<20s} {str(coefficient):>12s}\n")
-		#print(f"  Written overall reaction: {reaction_text}", flush=True,)
+		self.root.mkdir(parents=True, exist_ok=True)
+		filename = self.root / "Overall_Reaction.dat"
+		with open(filename, "w", encoding="utf-8") as handle:
+			handle.write(f"# Independent overall reactions: {len(reactions)}\n")
+			handle.write("# Basis orientation is not necessarily the kinetic direction.\n")
+			for n, vector in enumerate(reactions, 1):
+				if len(vector) != len(names):
+					raise ValueError("Overall stoichiometry/species mismatch.")
+				reactants = []
+				products = []
+				for name, coeff in zip(names, vector):
+					if not coeff:
+						continue
+					if self.model.species[name].kind.lower() != "molecule":
+						raise ValueError(f"Reaction {n}: {name} did not cancel.")
+					term = (self.format_stoichiometric_number(abs(coeff)) + name)
+					if coeff < 0:
+						reactants.append(term)
+					else:
+						products.append(term)
+				if not reactants or not products:
+					raise ValueError(f"Reaction {n}: invalid gas stoichiometry: {vector}")
+				handle.write(f"\nReaction {n}: " + " + ".join(reactants) + " --> " + " + ".join(products) + "\n")
+				for name, coeff in zip(names, vector):
+					handle.write(f"{name:<20s} {str(coeff):>12s}\n")
 		return filename
 
 	def write_profile(self) -> Path | None:
@@ -1178,11 +1149,17 @@ class DiagnosticsReporter:
 		self.plot_isothermal_species()
 
 	def plot_apparent_activation_energy(self):
-		table = (self.model.diagnostics.apparent_activation_energy)
-		if table is None or not table.rows:
-			return
-		folder = self.root / "APPARENT_ACTIVATION"
-		folder.mkdir(parents=True, exist_ok=True)
+		tables = (self.model.diagnostics.apparent_activation_energies)
+		for name, table in tables.items():
+			if table is None or not table.rows:
+				continue
+			folder = self.root / "APPARENT_ACTIVATION"
+			if name != "Overall":
+				folder = folder / name
+			self.plot_arrhenius_table(table, folder, name)
+
+	def plot_arrhenius_table(self, table, folder, name):
+		folder.mkdir(parents=True, exist_ok=True,)
 		metadata = table.metadata
 		data = np.asarray(table.rows, dtype=float)
 		temperatures = data[:, 0]
@@ -1200,8 +1177,8 @@ class DiagnosticsReporter:
 		ax.plot(inverse_T[order], ln_rate_fit[order], color="black", linewidth=1,
 				label=(rf"$E_{{app}}$ = {Ea:.3f} eV"  f"\n({Ea_kJmol:.1f} kJ/mol)" "\n" rf"$R^2$ = {r_squared:.4f}"),)
 		ax.set_xlabel(r"$1000/T$ (K$^{-1}$)")
-		ax.set_ylabel(r"$\ln(r_{\mathrm{overall}})$")
-		ax.set_title("Overall steady-state Arrhenius plot")
+		ax.set_ylabel(r"$\ln(r)$")
+		ax.set_title(f"{name}: Steady-state Arrhenius plot")
 		ax.legend(frameon=False)
 		ax.grid(alpha=0.15, linewidth=0.4)
 		fig.tight_layout()
@@ -1209,7 +1186,7 @@ class DiagnosticsReporter:
 		plt.close(fig)
 
 		with open(folder / "Summary.txt", "w") as fh:        # Write summary
-			fh.write("Overall apparent activation energy\n")
+			fh.write(f"Apparent activation energy: {name}\n")
 			fh.write("Fixed-pressure surface steady state\n\n")
 			fh.write(f"Ea = {Ea:.6f} eV\n")
 			fh.write(f"Ea = {Ea_kJmol:.4f} kJ/mol\n")
@@ -1220,10 +1197,13 @@ class DiagnosticsReporter:
 			fh.write("\nGas pressures (Pa):\n")
 			for name, pressure in (metadata["gas_pressures"].items()):
 				fh.write(f"  {name}: {pressure:.6e}\n")
-			fh.write("\nOverall reaction stoichiometry:\n")
-			for name, coefficient in (metadata["stoichiometry"].items()):
-				if coefficient != 0.0:
-					fh.write(f"  {name}: {coefficient:+g}\n")
+			stoichiometry = metadata.get("stoichiometry", {})
+			if stoichiometry:
+				fh.write("\nOverall reaction stoichiometry:\n")
+				for species_name, coefficient in stoichiometry.items():
+					coefficient = float(coefficient)
+					if coefficient != 0.0:
+						fh.write(f"  {species_name}: {coefficient:+g}\n")
 
 	def write_control_tables(self, tables, directory):  # WITH several tables
 		if not tables:
@@ -1301,8 +1281,8 @@ class DiagnosticsReporter:
 			print("No control tables available to plot.", flush=True,)
 			return
 		for name, table in control_tables.items():
-			if table is None:
-				print(f"Skipping empty control table: {table_name}", flush=True,)
+			if table is None or not table.rows:
+				print(f"Skipping empty control table: {name}", flush=True,)
 				continue
 			headers = getattr(table, "headers", None,)
 			rows = getattr(table, "rows", None,)

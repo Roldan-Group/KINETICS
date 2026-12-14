@@ -365,66 +365,34 @@ class REquations:
 		return net_factor * rate, net_factor
 
 	def overall_stoichiometry(self) -> list[sp.Expr]:
-		"""    Determine the overall molecular reaction by eliminating adsorbed intermediates.
-		Only forward processes are used to determine the overall reaction.   """
 		names = self.dynamic_species_names()
-		if not names:
-			return []
 		factors = self.model.equations.equation_factors
-		process_ids = list(self.model.processes.keys())
-		if len(process_ids) % 2 != 0:
-			raise ValueError("Overall stoichiometry requires consecutive forward/backward process pairs, but "
-							 f"{len(process_ids)} processes were found.")
-		# Only forward reactions: 0, 2, 4, ...
-		forward_indices = list(range(0, len(process_ids), 2))
-		# Stoichiometric matrix using forward processes only.
-		stoich_matrix = sp.Matrix([[sp.nsimplify(factors[name][i]) for i in forward_indices] for name in names])
-		# Adsorbed intermediates must disappear from the overall reaction.
-		ads_names = [name for name in names if is_adsorbed_like(self.model.species[name])]
-		ads_matrix = sp.Matrix([[sp.nsimplify(factors[name][i]) for i in forward_indices] for name in ads_names])
-		if ads_matrix.rows == 0:
-			return []
-		nullspace = ads_matrix.nullspace()
-		if not nullspace:
-			return []
-		candidates = []
-		# Evaluate all null-space vectors rather than assuming ns[0].
-		for vector in nullspace:
-			v_int = self.normalise_integer_vector(vector)
-			overall = stoich_matrix * v_int
-			# Ignore complete cancellations: 0 -> 0
-			if all(value == 0 for value in overall):
-				continue
-			# There must be a molecular reaction.
-			molecular = [value for name, value in zip(names, overall)
-						 if is_molecule(self.model.species[name]) and value != 0]
-			if molecular:
-				candidates.append((v_int, overall))
-		if not candidates:
-			return []
-		# Prefer a candidate consistent with the supplied feed: initially pressurised molecules should be consumed.
-		for _, overall in candidates:
-			valid = True
-			has_reactant = False
-			has_product = False
-			for name, coefficient in zip(names, overall):
-				if coefficient == 0:
-					continue
-				species = self.model.species[name]
-				if not is_molecule(species):
-					continue
-				pressure0 = float(getattr(species, "pressure0", 0.0))
-				if pressure0 > 0.0:
-					has_reactant = True
-					if coefficient > 0:
-						valid = False
-						break
-				else:
-					if coefficient > 0:
-						has_product = True
-			if valid and has_reactant and has_product:
-				return list(overall)
-		return list(candidates[0][1])  # Fall back to first non-zero molecular solution.
+		ids = list(self.model.processes)
+		if len(ids) % 2:
+			raise ValueError("Expected consecutive reversible process pairs.")
+		for name in names:		# Verify forward/backward stoichiometry.
+			for i in range(0, len(ids), 2):
+				if not np.isclose(factors[name][i] + factors[name][i + 1], 0.0, atol=1e-12,	rtol=0.0,):
+					raise ValueError(f"Processes {ids[i]} and {ids[i + 1]} are not reversible for {name}.")
+		forward = list(range(0, len(ids), 2))
+		S = sp.Matrix([[sp.nsimplify(factors[name][i]) for i in forward] for name in names])
+		ads_indices = [i for i, name in enumerate(names) if is_adsorbed_like(self.model.species[name])]
+		ads = S.extract(ads_indices, list(range(len(forward))),)
+		candidates = [S * vector for vector in ads.nullspace()]# Eliminate accumulation of surface intermediates.
+		candidates = [vector for vector in candidates if any(value != 0 for value in vector)]
+		# Determine linearly independent overall reactions.
+		basis = (sp.Matrix.hstack(*candidates).columnspace() if candidates else [])
+		reactions = []
+		for vector in basis:
+			vector = self.normalise_integer_vector(vector)
+			feed_change = sum(vector[i]	for i, name in enumerate(names)	if (is_molecule(self.model.species[name])
+                                                                      and self.model.species[name].pressure0 > 0.0))
+			if feed_change > 0:
+				vector = -vector
+			reactions.append(list(vector))
+		self.model.equations.overall_reactions = reactions
+		# Retain the original attribute for compatibility.
+		return reactions[0] if reactions else []
 
 	@staticmethod
 	def normalise_integer_vector(vector):

@@ -38,6 +38,7 @@ class CoveragePoint:
 	energy0: float = 0.0
 	frequencies: list[float] = field(default_factory=list)
 	vibrational_weights: list[float] = field(default_factory=list)
+	ir_intensities: list[float] = field(default_factory=list)
 
 @dataclass
 class Species:      # SYSTEMS in the reaction (not in coverage)
@@ -127,7 +128,7 @@ class Scan:
 
 @dataclass(slots=True)
 class TPRConditions:
-	temperature_initial: float = 50.0
+	temperature_initial: float = 150.0
 	temperature_final: float = 1273.0
 	temperature_step: float = 1.0
 	heating_rate: float = 5.0      # K/min
@@ -145,11 +146,10 @@ class Conditions:
 class EquationResults:
 	isothermal: dict[str, list[sp.Expr]] = field(default_factory=dict)
 	equation_factors: dict[str, list[float]] = field(default_factory=dict)
-
 	tpd: dict[str, list[sp.Expr]] = field(default_factory=dict)
 	tpd_factors: dict[str, list[float]] = field(default_factory=dict)
-
 	overall_stoichiometry: list[sp.Expr] = field(default_factory=list)
+	overall_reactions: list[list[sp.Expr]] = field(default_factory=list)
 
 @dataclass(slots=True)
 class ProfileResults:
@@ -247,6 +247,16 @@ def validate_vibrational_weights(frequencies: list[float], weights: list[float],
 							 "Expected a value between 0 and 1.")
 	return list(weights)
 
+def validate_ir_intensities(frequencies, intensities, *, label,):
+	if not intensities:
+		return []
+	if len(frequencies) != len(intensities):
+		raise ValueError(f"{label}: Inconsistent IR data.\n  Frequencies    = {len(frequencies)}\n"
+						 f"  IR intensities = {len(intensities)}")
+	for i, intensity in enumerate(intensities):
+		if not math.isfinite(intensity) or intensity < 0.0:
+			raise ValueError(f"{label}: Invalid IR intensity for mode {i + 1}: {intensity}")
+	return list(intensities)
 
 def parse_system(lines, i):
 	name = lines[i].split("=", 1)[1].strip()
@@ -281,6 +291,13 @@ def parse_system(lines, i):
 					if point.vibrational_weights:
 						raise ValueError(f"{species.name}: Duplicate weights at coverage {point.coverage:g} ML.")
 					point.vibrational_weights = [float(x) for x in value.split()]
+				elif key == "IRINTENSITY":
+					if not species.coverage_model:
+						raise ValueError(f"{species.name}: IRINTENSITY must follow a POINT definition.")
+					point = species.coverage_model[-1]
+					if point.ir_intensities:
+						raise ValueError(f"{species.name}: Duplicate IR intensities at {point.coverage:g} ML.")
+					point.ir_intensities = [float(x) for x in value.split()]
 				else:
 					raise ValueError(f"{species.name}: unexpected keyword {key!r} in MODEL_COVERAGE.")
 				i += 1
@@ -345,11 +362,14 @@ def parse_system(lines, i):
 				else:
 					raise ValueError(f"{species.name}: invalid ISITES definition: {value}")
 		i += 1
-	species.vibrational_weights = validate_vibrational_weights(species.frequencies, species.vibrational_weights,
+	species.vibrational_weights = validate_vibrational_weights(species.frequencies,	species.vibrational_weights,
 															   label=species.name,)
+	species.ir_intensities = validate_ir_intensities(species.frequencies, species.ir_intensities, label=species.name,)
 	for point in species.coverage_model:
-		point.vibrational_weights = validate_vibrational_weights(point.frequencies, point.vibrational_weights,
-																 label=f"{species.name}, coverage={point.coverage:g} ML",)
+		label = (f"{species.name}, coverage={point.coverage:g} ML")
+		point.vibrational_weights = validate_vibrational_weights(point.frequencies,	point.vibrational_weights,
+																 label=label,)
+		point.ir_intensities = validate_ir_intensities(point.frequencies, point.ir_intensities, label=label,)
 	if species.coverage_model or footprint is not None:    # Preserve the occupancy of the reference DFT configuration.
 		species.dft_sites = species.nsites
 	if footprint is not None:    # Assign the kinetic site occupancy.

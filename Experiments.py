@@ -293,6 +293,7 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 		expected_shape = (len(dynamic_species), len(dynamic_species),)
 		if jac_physical.shape != expected_shape:
 			raise ValueError(f"Jacobian returned shape {jac_physical.shape}; expected {expected_shape}.")
+
 		# S diagonal:     gas variables -> pressure_std     coverages -> 1
 		scales = np.ones(len(dynamic_species), dtype=float)
 		scales[gas_indices] = float(pressure_std)
@@ -591,7 +592,19 @@ class TPR:
 		return results
 
 	def temperature_values(self) -> np.ndarray:
-		return np.arange(150.0, 1273.0 + 5.0, 5.0)
+		conditions = self.model.conditions.tpr
+		start = float(conditions.temperature_initial)
+		stop = float(conditions.temperature_final)
+		step = float(conditions.temperature_step)
+		if not (np.all(np.isfinite([start, stop, step])) and 0.0 < start < stop	and step > 0.0):
+			raise ValueError("Invalid TPR temperature programme.")
+		values = np.arange(start, stop, step, dtype=float)
+		values = values[values < stop]
+		if (np.isclose(values[-1], stop, rtol=0.0, atol=1e-9) and len(values) > 1):
+			values[-1] = stop
+		else:
+			values = np.append(values, stop)
+		return values
 
 	def pre_equilibrate_tpr_state(self, *, surface_rhs_func, y0: np.ndarray, temp_i: float, adsorbates: list[str],
 								  site_occupancies: np.ndarray, maximum_relaxation_time: float = 100.0,
@@ -916,11 +929,15 @@ class TPR:
 				raise FloatingPointError(f"Non-finite TPR derivative {i}: {numerical_value}")
 
 		rhs_call_count = 0
+		calls_before_attempt = 0
+		rhs_call_limit = 50000
 
 		def ode_rhs(time_num: float, y: np.ndarray,) -> np.ndarray:
 			""" Evaluate d(theta)/dt at one time and state. """
 			nonlocal rhs_call_count
 			rhs_call_count += 1
+			if rhs_call_count - calls_before_attempt > rhs_call_limit:
+				raise RuntimeError(f"TPR exceeded {rhs_call_limit} RHS evaluations.")
 			time_num = float(time_num)
 			temperature_num = float(temperature_profile(time_num))
 			state = np.asarray(y, dtype=float,).reshape(-1)
@@ -986,7 +1003,7 @@ class TPR:
 
 				trial = solve_ivp(method=method, **integration_options,)
 
-			except (FloatingPointError, ValueError, OverflowError,) as error:
+			except (RuntimeError, FloatingPointError, ValueError, OverflowError,) as error:
 				attempted_methods.append({"method": method, "success": False, "complete": False,
 										  "message": (f"{type(error).__name__}: {error}"),
 										  "nfev": (rhs_call_count - calls_before_attempt),
@@ -1074,9 +1091,13 @@ class TPR:
 			concentrations[np.ix_(overfilled, site_occupancies > 0.0)] /= (occupied_fraction[overfilled, None])
 
 		# Evaluate the gas-production spectra.
-		spectra = self.evaluate_tpr_spectra(gas_species=gas_species, gas_rate_func=gas_rate_func,
-											temperatures=temperatures, concentrations=concentrations,
-											temp_i=temp_i, beta=beta,)
+		try:
+			spectra = self.evaluate_tpr_spectra(gas_species=gas_species, gas_rate_func=gas_rate_func,
+												temperatures=temperatures, concentrations=concentrations,
+												temp_i=temp_i, beta=beta,)
+		except (FloatingPointError, OverflowError, ValueError) as error:
+			print(f"WARNING: Invalid TPR spectra for {gas_name}: {error}", flush=True,)
+			return None
 
 		return TPRResult(gas=gas_name, heating_rate=beta_min, temperatures=temperatures.copy(),
 						 adsorbates=list(adsorbates), gas_species=list(gas_species), concentrations=concentrations,
@@ -1133,11 +1154,9 @@ class TPR:
 					rates[index] = float(value_array[0])
 			invalid = ~np.isfinite(rates)
 			if np.any(invalid):
-				print(f"WARNING: Non-finite TPR rates for {gas} at temperatures:\n{temperatures[invalid]}",	flush=True,)
-				rates[invalid] = np.nan
-			rates = np.nan_to_num(rates, nan=0.0, posinf=0.0, neginf=0.0,)
-			# TPD/TPR spectra represent gas production. Negative
-			# values correspond to gas consumption and are discarded.
+				raise FloatingPointError(f"Non-finite TPR rates for {gas} at temperatures: {temperatures[invalid]}")
+
+			# TPD/TPR spectra represent gas production. Negative values correspond to gas consumption and are discarded.
 			spectra[gas] = np.maximum(rates, 0.0,)
 		return spectra
 

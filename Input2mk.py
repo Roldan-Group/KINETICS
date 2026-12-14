@@ -494,9 +494,11 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 				fh.write(f" {weight:.8f}")
 			fh.write("\n")
 	if system.ir_intensities:
+		if len(system.ir_intensities) != len(system.frequencies):
+			raise ValueError(f"{system.name}: Inconsistent IR intensities.")
 		fh.write(" IRINTENSITY =")
-		for i in system.ir_intensities:
-			fh.write(f" {i:.5f}")
+		for intensity in system.ir_intensities:
+			fh.write(f" {intensity:.10e}")
 		fh.write("\n")
 	if system.degeneracy is not None:
 		fh.write(f" DEGENERATION = {system.degeneracy}\n")
@@ -577,6 +579,14 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 					for weight in weights:
 						fh.write(f" {weight:.8f}")
 					fh.write("\n")
+			ir = cov_system.ir_intensities
+			if ir:
+				if len(ir) != len(cov_system.frequencies):
+					raise ValueError(f"{cov_name}: Inconsistent IR intensities.")
+				fh.write("  IRINTENSITY =")
+				for intensity in ir:
+					fh.write(f" {intensity:.10e}")
+				fh.write("\n")
 		fh.write(" END_MODEL_COVERAGE\n")
 	fh.write("END\n\n")
 
@@ -732,15 +742,6 @@ def ir_intensities(derivative_matrix, eigenvectors):
 	for dmu in mode_derivs:
 		intensities.append(float(np.dot(dmu,dmu)))
 	return intensities
-
-def normalize_ir(intensities):
-	intensities = np.asarray(intensities, dtype=float)
-	if len(intensities) == 0:
-		return []
-	imax = np.max(intensities)
-	if imax > 0:
-		intensities /= imax
-	return intensities.tolist()
 
 def compute_ir_intensities(freqfile, reader, eigenvectors):
 	displaced = reader.read_displaced_geometries(freqfile)
@@ -1017,7 +1018,7 @@ def main(inputfile):
 			frequencies_array = np.asarray(frequencies, dtype=float)
 			system.frequencies = frequencies_array[keep].tolist()
 			if len(ir_intensities) == len(frequencies):
-				system.ir_intensities = normalize_ir(np.asarray(ir_intensities)[keep])
+				system.ir_intensities = np.asarray(ir_intensities, dtype=float)[keep].tolist()
 			else:
 				system.ir_intensities = []
 			system.vibrational_weights = [1.0 for _ in system.frequencies]
@@ -1025,7 +1026,7 @@ def main(inputfile):
 			#	  f"\n  Internal modes  = {np.count_nonzero(keep)}", flush=True,)
 		else:
 			system.frequencies = frequencies
-			system.ir_intensities = normalize_ir(ir_intensities)
+			system.ir_intensities = np.asarray(ir_intensities, dtype=float).tolist()
 			if system.system_type == "Surface":
 				maxsites = (system.maxsites if system.maxsites is not None else 1)
 				system.area = surface_area(atoms, maxsites)
