@@ -253,7 +253,7 @@ def solve_ode_system(model, t_span: tuple[float, float], t_eval: np.ndarray,	dyn
 	class SolverWorkLimit(RuntimeError):
 		pass
 	rhs_call_count = 0
-	solver_limits = {"LSODA": 500000, "BDF": 25000, "Radau": 25000,}
+	solver_limits = {"LSODA": 500000, "BDF": 50000, "Radau": 50000,}
 
 	def ode_system(t_num, y_scaled, *args):
 		nonlocal rhs_call_count
@@ -733,7 +733,7 @@ class TPR:
 				calls_before_attempt = (rhs_call_count)
 				try:
 					trial = solve_ivp(fun=relaxation_rhs, t_span=(elapsed_time, target_time,), y0=y_current,
-									  method=method, rtol=rtol, atol=atol, max_step=max(interval_duration / 10.0,
+									  method=method, rtol=rtol, atol=atol, max_step=max(interval_duration / 50.0,
 																						np.finfo(float).tiny,),)
 				except (FloatingPointError, ValueError, OverflowError,) as error:
 					attempts.append({"method": method, "start_time_s": elapsed_time, "target_time_s": target_time,
@@ -930,7 +930,8 @@ class TPR:
 
 		rhs_call_count = 0
 		calls_before_attempt = 0
-		rhs_call_limit = 50000
+		# Maximum number of RHS evaluations permitted per TPR solver attempt.
+		rhs_call_limit = 100000
 
 		def ode_rhs(time_num: float, y: np.ndarray,) -> np.ndarray:
 			""" Evaluate d(theta)/dt at one time and state. """
@@ -1105,6 +1106,7 @@ class TPR:
 													"integration_variable": "time", "integration_time_s": time_f,
 													"solver_method": selected_method, "solver_success": True,
 													"solver_attempts": attempted_methods,
+													"pre_equilibration": pre_equilibration_metadata,
 													"initial_occupied_fraction": (total_initial_coverage),
 													"maximum_internal_step_s": (maximum_time_step),
 													"maximum_internal_step_K": (maximum_temperature_step),

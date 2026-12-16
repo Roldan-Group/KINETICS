@@ -83,6 +83,8 @@ class DiagnosticResults:
 	tpr_peaks: list[TPRPeakResult] = field(default_factory=list)
 	model_tables: dict[str, TableResult] = field(default_factory=dict)
 	errors: list[str] = field(default_factory=list)
+	# Store the actual steady-state concentrations at each temperature.
+	steady_states: dict[float, dict[str, float]] = field(default_factory=dict)
 
 
 # --- GENERIC
@@ -425,8 +427,18 @@ class Diagnostics:
 		return functions, derivatives
 
 	def k_values(self, temperature_value: float, concentration, functions) -> np.ndarray:
+		"""Evaluate and validate the elementary rate constants at the current surface state."""
 		args = (temperature_value, *concentration)
-		return np.asarray([functions["k_func"][pid](*args) for pid in functions["process_ids"]], dtype=float,)
+		process_ids = functions["process_ids"]
+		values = np.asarray([functions["k_func"][pid](*args) for pid in process_ids], dtype=float,)
+		# Individual elementary rate constants must be finite and non-negative.
+		invalid = (~np.isfinite(values)) | (values < 0.0)
+		if np.any(invalid):
+			i = int(np.flatnonzero(invalid)[0])
+			raise FloatingPointError(f"Process {process_ids[i]}: invalid rate constant "
+									 f"k={values[i]:.12e} at T={temperature_value:g} K. "
+									 f"Concentrations={concentration}")
+		return values
 
 	def rates_at(self, temperature_value: float, concentration: np.ndarray, functions):
 		k_values = self.k_values(temperature_value, concentration, functions)
@@ -517,7 +529,7 @@ class Diagnostics:
 				return np.asarray(values, dtype=float)
 
 			solution = least_squares(residual, x0, bounds=(0.0, np.inf), xtol=1.0e-10, ftol=1.0e-10,
-			                         gtol=1.0e-10, max_nfev=2000,)
+			                         gtol=1.0e-10, max_nfev=20000,)
 			concentration, k_values, rhs = evaluate_state(solution.x)
 			if not valid_state(concentration, rhs):
 
@@ -532,7 +544,8 @@ class Diagnostics:
 					def fixed_pressure_rhs(time_value, x):
 						nonlocal calls
 						calls += 1
-						if calls > 15000:
+						# Allow additional RHS evaluations for stiff surface relaxation.
+						if calls > 150000:
 							raise RuntimeError("Fixed-pressure relaxation exceeded RHS evaluation limit.")
 						return evaluate_state(x)[2][ads]
 					try:
@@ -567,6 +580,10 @@ class Diagnostics:
 					self.results.errors.append(message)
 					print(f"WARNING: {message}", flush=True,)
 			if cache[temp_num] is not None:
+				# Retain the unperturbed steady-state concentrations used in the diagnostics.
+				concentration = cache[temp_num][0]
+				self.results.steady_states[float(temp_num)] = dict(
+					zip(context["dynamic_species"], map(float, concentration)))
 				yield temp_num, cache[temp_num]
 
 	def apparent_activation_energy(self, context, functions, temperature_range=None, eps=1.0e-30,):
@@ -837,6 +854,14 @@ class Diagnostics:
 		names = context["dynamic_species"]
 		gases = [names[i] for i in context["gas_indices"]]
 		adsorbates = [name for name in names if is_adsorbate(self.model.species[name])]
+		ir_available = {}
+		for name in names:
+			species = self.model.species[name]
+			has_reference = bool(species.frequencies and species.ir_intensities)
+			has_coverage = any(point.frequencies and point.ir_intensities for point in species.coverage_model)
+			ir_available[name] = has_reference or has_coverage
+			if not ir_available[name]:
+				print(f"WARNING: No IR data available for {name}.", flush=True)
 		# Construct spectral interpolators only once.
 		interpolators = {name: self.build_ir_interpolator(self.model.species[name],	wavenumbers, sigma,)
 		                 for name in names}
@@ -844,6 +869,11 @@ class Diagnostics:
 			states = context["concentrations"][temp_num]
 			times = np.asarray(sorted(states), dtype=float)
 			for phase, phase_names in {"gas": gases, "adsorbates": adsorbates,}.items():
+				# Record species excluded because no calculated IR intensities are available.
+				missing_species = [name for name in phase_names if not ir_available[name]]
+				phase_names = [name for name in phase_names if ir_available[name]]
+				if not phase_names:
+					continue
 				intensity = np.zeros((len(times), len(wavenumbers)), dtype=float,)
 				for i, time_value in enumerate(times):
 					concentration = states[float(time_value)]
@@ -861,12 +891,12 @@ class Diagnostics:
 						theta = coverage_by_site.get(species.sites, 0.0)
 						intensity[i] += (amount	* interpolators[name](theta))
 				coverage_dependent = any(sum(bool(point.frequencies and point.ir_intensities)
-				                             for point in self.model.species[name].coverage_model) >= 2
-				                         for name in phase_names)
-				spectra.append(IRSpectrumResult(phase=phase, temperature=temp_num, wavenumbers=wavenumbers,	times=times,
+				                    for point in self.model.species[name].coverage_model) >= 2 for name in phase_names)
+				# Retain the spectral conditions for the output file.
+				spectra.append(IRSpectrumResult(phase=phase, temperature=temp_num, wavenumbers=wavenumbers, times=times,
 				                                intensities=intensity, species=list(phase_names),
-				                                metadata={"coverage_dependent": coverage_dependent,
-				                                          "sigma_cm-1": sigma,},))
+				                                metadata={"coverage_dependent": coverage_dependent, "sigma_cm-1": sigma,
+				                                          "missing_species": missing_species,},))
 		self.results.ir_spectra = spectra
 
 	# --- TPR analysis

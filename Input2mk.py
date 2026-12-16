@@ -77,6 +77,8 @@ class SystemDefinition:
 	maxsites: int | None = None
 	model_coverage: list[str] = field(default_factory=list)
 	footprint: float | None = None		# the contribution of a kinetic species to the occupied surface fraction
+	atom_composition: dict[str, int] = field(default_factory=dict)
+	fragment_compositions: list[dict[str, int]] | None = None
 
 @dataclass
 class CoveragePoint:
@@ -290,7 +292,7 @@ class VaspReader(BaseReader):
 				i += 2
 				positions = []
 				while i < len(lines):
-					line = lines[i]
+					line = re.sub(r"(?<=[\d.])(?=[+-])", " ", lines[i])
 					if not line.strip():
 						break
 					words = line.split()
@@ -385,11 +387,12 @@ class VaspReader(BaseReader):
 					raise ValueError("Missing eigenvector coordinate header.")
 				i += 1
 			while i < len(lines):	# Read atomic displacements
-				words = lines[i].split()
+				line = re.sub(r"(?<=[\d.])(?=[+-])", " ", lines[i])
+				words = line.split()
 				if len(words) != 6:
 					break
 				try:
-					vector.extend([	float(words[-3]), float(words[-2]),	float(words[-1]),])
+					vector.extend([float(words[-3]), float(words[-2]), float(words[-1])])
 				except ValueError:
 					break
 				i += 1
@@ -471,10 +474,27 @@ def write_processes(fh, reactions):
 		fh.write(f"PROCESS = {r.kind} {process_expression(r)}\n")
 	fh.write("\n")
 
+def write_composition_data(fh, system, indent=" "):
+
+	def format_composition(composition):
+		return " ".join(f"{element}:{number}" for element, number in sorted(composition.items()))
+
+	if system.atom_composition:
+		composition = format_composition(system.atom_composition)
+		fh.write(f"{indent}ATOM_COMPOSITION = {composition}\n")
+	if system.fragment_compositions is None:
+		fragments = "UNKNOWN"
+	elif not system.fragment_compositions:
+		fragments = "NONE"
+	else:
+		fragments = " | ".join(format_composition(fragment) for fragment in system.fragment_compositions)
+	fh.write(f"{indent}FRAGMENTS = {fragments}\n")
+
 def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDefinition],
 				 surface_lookup: dict[str, SystemDefinition]):
 	fh.write(f"SYSTEM = {system.name}\n")
 	fh.write(f" TYPE = {system.system_type}\n")
+	write_composition_data(fh, system, indent=" ",)
 	fh.write(f" SYSPATH = {system.syspath}\n")
 	if system.freqpath:
 		fh.write(f" FREQPATH = {system.freqpath}\n")
@@ -569,7 +589,8 @@ def write_system(fh, system: SystemDefinition, system_lookup: dict[str, SystemDe
 			fh.write(f"  POINT = {coverage:.6f} {cov_system.energy:.8f}")
 			for freq in cov_system.frequencies:
 				fh.write(f" {freq:.3f}")
-			fh.write("\n")
+			fh.write(f"  # {cov_name}\n")
+			write_composition_data(fh, cov_system, indent="  ",)
 			weights = cov_system.vibrational_weights
 			if weights:
 				if len(weights) != len(cov_system.frequencies):
@@ -769,16 +790,28 @@ def identify_mobile_atoms(eigenvectors, tolerance=1.0e-8):
 	maximum_displacement = np.max(displacement, axis=0)
 	return np.flatnonzero(maximum_displacement > tolerance)
 
-
-def identify_molecular_fragments(atoms, eigenvectors, *, scale=1.15, tolerance=1.0e-8,):
+def identify_molecular_fragments(atoms, eigenvectors=None, *, atom_indices=None, scale=1.15, tolerance=1.0e-8,):
 	"""Identify connected molecular fragments among displaced atoms.
-	scale determines how permissive the connectivity criterion d_i+d_j	"""
-	mobile = identify_mobile_atoms(eigenvectors, tolerance=tolerance,)
-	if len(mobile) == 0:
-		return []
-	modes = np.asarray(eigenvectors, dtype=float)
-	if modes.reshape(len(modes), -1, 3).shape[1] != len(atoms):
-		raise ValueError("Eigenvectors and atomic geometry have different dimensions.")
+	Scale determines how permissive the connectivity criterion d_i+d_j	"""
+	if atom_indices is None:
+		if eigenvectors is None:
+			raise ValueError("Eigenvectors or atom_indices must be provided.")
+		mobile = identify_mobile_atoms(eigenvectors, tolerance=tolerance,)
+		if len(mobile) == 0:
+			return []
+		modes = np.asarray(eigenvectors, dtype=float)
+		if modes.reshape(len(modes), -1, 3).shape[1] != len(atoms):
+			raise ValueError("Eigenvectors and atomic geometry have different dimensions.")
+	else:
+		mobile = np.asarray(atom_indices, dtype=int)
+		if mobile.ndim != 1:
+			raise ValueError("atom_indices must be one-dimensional.")
+		if np.any(mobile < 0) or np.any(mobile >= len(atoms)):
+			raise ValueError("atom_indices outside the atomic geometry.")
+		if len(np.unique(mobile)) != len(mobile):
+			raise ValueError("Duplicate atom indices.")
+		if len(mobile) == 0:
+			return []
 	atomic_numbers = atoms.get_atomic_numbers()    # Covalent radii of the displaced atoms.
 	radii = covalent_radii[atomic_numbers[mobile]]
 	distances = atoms.get_all_distances(mic=True)    # Distances with periodic boundary conditions.
@@ -903,7 +936,7 @@ def project_normal_modes(atoms, eigenvectors, atom_indices=None, mass_weighted=T
 		raise ValueError(f"Eigenvector dimension = {modes.shape[1]}, expected {3 * natoms}. "
 						 "Check the atom mapping in the frequency calculation.")
 	if not mass_weighted:
-		sqrt_masses = np.repeat(np.sqrt(atoms.get_masses()), 3)
+		sqrt_masses = np.repeat(np.sqrt(freq_atoms.get_masses()), 3)
 		modes = modes * sqrt_masses[None, :]
 	norms = np.linalg.norm(modes, axis=1)
 	if np.any(norms <= 0.0):
@@ -964,9 +997,59 @@ def print_mode_projections(name, frequencies, projections):
 	print(f"\nExpected external modes = {projections['rank']}\nSum of external weights = "
 		  f"{np.sum(projections['external']):.6f}",	flush=True,)
 
+def populate_composition_data(model, geometries, mobile_by_system):
+	"""Determine elemental compositions and adsorbate fragments."""
+	surfaces = {}
+	for system in model.systems:    # Determine the elemental composition of every DFT system.
+		atoms = geometries.get(system.name)
+		if atoms is None:
+			continue
+		system.atom_composition = dict(Counter(atoms.get_chemical_symbols()))
+		# Identify the composition of each reference surface.
+		if (system.system_type == "Surface" and system.sites is not None):
+			if system.sites in surfaces:
+				raise ValueError(f"Multiple surfaces for site {system.sites!r}.")
+			surfaces[system.sites] = system.atom_composition
+	for system in model.systems:    # Identify the atomic and molecular fragments.
+		atoms = geometries.get(system.name)
+		if atoms is None:
+			continue
+		symbols = atoms.get_chemical_symbols()
+		if system.system_type == "Surface":
+			system.fragment_compositions = []
+			continue
+		elif system.system_type == "Molecule":
+			indices = np.arange(len(atoms), dtype=int)
+		elif system.system_type == "Adsorbate":
+			slab = surfaces.get(system.sites)
+			if slab is None:
+				print(f"WARNING: {system.name}: no reference surface; fragments unknown.", flush=True,)
+				continue
+			excess = Counter(system.atom_composition)        # Subtract the reference surface composition.
+			excess.subtract(slab)
+			if any(n < 0 for n in excess.values()):
+				print("WARNING: {system.name}: composition differs from reference slab; fragments unknown.",flush=True,)
+				continue
+			excess = {element: number for element, number in excess.items() if number > 0}
+			if any(element in slab for element in excess):
+				indices = mobile_by_system.get(system.name)
+				if indices is None or Counter(symbols[i] for i in indices) != Counter(excess):
+					system.fragment_compositions = None
+					print(f"WARNING: {system.name}: shared substrate elements; fragments unknown.", flush=True)
+					continue
+			else:
+				indices = np.asarray([i for i, element in enumerate(symbols) if element in excess], dtype=int)
+		else:
+			continue
+		# Determine molecular connectivity among adsorbate atoms.
+		fragments = identify_molecular_fragments(atoms, atom_indices=indices,)
+		system.fragment_compositions = [dict(Counter(symbols[i] for i in fragment)) for fragment in fragments]
+
 # --- Main
 def main(inputfile):
 	model = parse_input(inputfile)
+	geometries = {}
+	mobile_by_system = {}
 	for system in model.systems:
 		if system.syspath is None:
 			continue
@@ -975,18 +1058,32 @@ def main(inputfile):
 			raise NotImplementedError(f"{system.name}: Eigenvector-based vibrational "
 									  "weighting is currently implemented for VASP only.")
 		atoms = reader.read_system(system.syspath)
+		geometries[system.name] = atoms
 		system.energy = atoms.get_total_energy()
 		freqfile = system.freqpath or system.syspath
-
 		frequencies, eigenvectors = reader.read_normal_modes(freqfile)
+		freq_atoms = atoms if freqfile == system.syspath else reader.read_system(freqfile)
 		if frequencies:
-			if eigenvectors.shape != (len(frequencies), 3 * len(atoms)):
-				raise ValueError(f"{system.name}: Inconsistent frequency/eigenvector dimensions.")
+			expected_shape = (len(frequencies), 3 * len(freq_atoms))
+			if eigenvectors.shape != expected_shape:
+				raise ValueError(f"{system.name}: Inconsistent frequency/eigenvector dimensions.\n"
+								 f" SYSPATH          = {system.syspath}\n"
+								 f" FREQPATH         = {freqfile}\n"
+								 f" Energy atoms     = {len(atoms)}\n"
+								 f" Frequency atoms  = {len(freq_atoms)}\n"
+								 f" Eigenvector shape = {eigenvectors.shape}\n"
+								 f" Expected shape    = {expected_shape}")
+			if Counter(atoms.get_chemical_symbols()) != Counter(freq_atoms.get_chemical_symbols()):
+				print(f"WARNING: {system.name}: Energy and frequency structures have different compositions.\n"
+					  f" Using {freqfile} as an approximate vibrational reference.", flush=True,)
+
+		if frequencies and Path(freqfile).resolve() == Path(system.syspath).resolve():
+			mobile_by_system[system.name] = identify_mobile_atoms(eigenvectors)
 		ir_intensities = []
 		if frequencies and reader.has_dipoles(freqfile):
 			# Convert mass-weighted eigenvectors
 			# into Cartesian normal-coordinate displacements.
-			sqrt_masses = np.repeat(np.sqrt(atoms.get_masses()), 3)
+			sqrt_masses = np.repeat(np.sqrt(freq_atoms.get_masses()), 3)
 			norms = np.linalg.norm(eigenvectors, axis=1)
 			if np.any(norms <= 0.0):
 				raise ValueError(f"{system.name}: Zero-norm eigenvector.")
@@ -1005,11 +1102,11 @@ def main(inputfile):
 				system.vibrational_weights = [1.0 for _ in system.frequencies]
 				system.ir_intensities = []
 				continue
-			if len(frequencies) != 3 * len(atoms):
+			if len(frequencies) != 3 * len(freq_atoms):
 				raise ValueError(f"{system.name}: Expected {3 * len(atoms)} normal modes, got {len(frequencies)}.")
 			if len(frequencies) != len(eigenvectors):
 				raise ValueError(f"{system.name}: Found {len(frequencies)} frequencies but {len(eigenvectors)} eigenvectors.")
-			projections = project_normal_modes(atoms, eigenvectors, mass_weighted=True,)
+			projections = project_normal_modes(freq_atoms, eigenvectors, mass_weighted=True,)
 			n_external = projections["rank"]
 			# Select the modes with the largest rigid-body character.
 			external_indices = np.argsort(projections["external"])[::-1][:n_external]
@@ -1032,10 +1129,11 @@ def main(inputfile):
 				system.area = surface_area(atoms, maxsites)
 				system.vibrational_weights = [1.0 for _ in system.frequencies]
 			if system.system_type == "Adsorbate":	# Molecular connectivity and projections
-				fragments = identify_molecular_fragments(atoms,	eigenvectors,)
-				weights = adsorbate_vibrational_weights(atoms=atoms, frequencies=frequencies, eigenvectors=eigenvectors,
+				fragments = identify_molecular_fragments(freq_atoms,	eigenvectors,)
+				weights = adsorbate_vibrational_weights(atoms=freq_atoms, frequencies=frequencies, eigenvectors=eigenvectors,
 														fragments=fragments, mass_weighted=True,)
 				system.vibrational_weights = weights.tolist()
+	populate_composition_data(model, geometries, mobile_by_system)
 	output = inputfile + ".mk.in"
 	write_mk(output, model)
 	print(f"Wrote {output}")

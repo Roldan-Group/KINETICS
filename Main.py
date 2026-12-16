@@ -12,13 +12,12 @@ from __future__ import annotations
 import argparse, re, time, math
 from dataclasses import dataclass, field
 from enum import Enum
+from collections import Counter
 import sympy as sp
 
 from Thermodynamics import Energy, PartitionFunctions
-from Kinetics import Profile, RConstants, REquations
-from Experiments import Isothermal, TPR
-from Kinetics import KineticsResults
-from Experiments import ExperimentResults
+from Kinetics import (Profile, RConstants, REquations, KineticsResults)
+from Experiments import (Isothermal, TPR, ExperimentResults)
 from Diagnostics import DiagnosticResults, Diagnostics
 from PrintModel import ThermodynamicsReporter, KineticsReporter, ExperimentReporter, DiagnosticsReporter
 from Symbols_def import kb, temp
@@ -39,6 +38,8 @@ class CoveragePoint:
 	frequencies: list[float] = field(default_factory=list)
 	vibrational_weights: list[float] = field(default_factory=list)
 	ir_intensities: list[float] = field(default_factory=list)
+	atom_composition: dict[str, int] = field(default_factory=dict)
+	fragment_compositions: list[dict[str, int]] | None = None
 
 @dataclass
 class Species:      # SYSTEMS in the reaction (not in coverage)
@@ -65,6 +66,8 @@ class Species:      # SYSTEMS in the reaction (not in coverage)
 	maxsites: int | None = None # Maximum number of available sites in the atomistic surface model
 	coverage_model: list[CoveragePoint] = field(default_factory=list)
 	dft_sites: float | None = None
+	atom_composition: dict[str, int] = field(default_factory=dict)
+	fragment_compositions: list[dict[str, int]] | None = None
 
 @dataclass
 class SpeciesCoefficient:   # reaction stoichiometry
@@ -258,6 +261,28 @@ def validate_ir_intensities(frequencies, intensities, *, label,):
 			raise ValueError(f"{label}: Invalid IR intensity for mode {i + 1}: {intensity}")
 	return list(intensities)
 
+def parse_atom_composition(value, *, label):
+	composition = {}
+	for token in value.split():
+		match = re.fullmatch(r"([A-Z][a-z]?):([1-9]\d*)", token)
+		if match is None:
+			raise ValueError(f"{label}: invalid elemental composition entry {token!r}.")
+		element, number = match.groups()
+		if element in composition:
+			raise ValueError(f"{label}: duplicate element {element!r} in ATOM_COMPOSITION.")
+		composition[element] = int(number)
+	if not composition:
+		raise ValueError(f"{label}: empty elemental composition.")
+	return composition
+
+def parse_fragments(value, *, label):
+	value = value.strip()
+	if value.upper() == "UNKNOWN":
+		return None
+	if value.upper() == "NONE":
+		return []
+	return [parse_atom_composition(fragment, label=label) for fragment in value.split("|")]
+
 def parse_system(lines, i):
 	name = lines[i].split("=", 1)[1].strip()
 	species = Species(name=name)
@@ -284,6 +309,15 @@ def parse_system(lines, i):
 						raise ValueError(f"{species.name}: POINT requires coverage and electronic energy.")
 					species.coverage_model.append(CoveragePoint(coverage=float(fields[0]), energy0=float(fields[1]),
 																frequencies=[float(x) for x in fields[2:]],))
+				elif key in {"ATOM_COMPOSITION", "FRAGMENTS"}:
+					if not species.coverage_model:
+						raise ValueError(f"{species.name}: {key} must follow a POINT definition.")
+					point = species.coverage_model[-1]
+					label = f"{species.name}, coverage={point.coverage:g} ML"
+					if key == "ATOM_COMPOSITION":
+						point.atom_composition = parse_atom_composition(value, label=label)
+					else:
+						point.fragment_compositions = parse_fragments(value, label=label)
 				elif key == "WEIGHTS3D":
 					if not species.coverage_model:
 						raise ValueError(f"{species.name}: WEIGHTS3D must follow a POINT definition.")
@@ -307,6 +341,10 @@ def parse_system(lines, i):
 			key, value = split_keyword(line)
 			if key == "TYPE":
 				species.kind = value
+			elif key == "ATOM_COMPOSITION":
+				species.atom_composition = parse_atom_composition(value, label=species.name)
+			elif key == "FRAGMENTS":
+				species.fragment_compositions = parse_fragments(value, label=species.name)
 			elif key in {"E0", "ENERGY", "ENERGY0"}:
 				species.energy0 = float(value)
 			elif key in {"DEGENERATION", "DEGENERACY"}:
@@ -451,6 +489,40 @@ def validate_coverage_models(model: MKModel) -> None:
 			if math.isclose(previous.coverage, current.coverage, rel_tol=0.0, abs_tol=1e-8,):
 				raise ValueError(f"{species.name}: duplicate coverage point at {current.coverage} ML.")
 
+def validate_composition_data(model: MKModel) -> None:
+	"""Verify consistency between elemental compositions and identified fragments."""
+	surfaces = {s.sites: s for s in model.species.values() if s.kind.lower() == "surface"}
+	for species in model.species.values():
+		kind = species.kind.lower()
+		configurations = [(species, species.name)]
+		configurations += [(p, f"{species.name}, coverage={p.coverage:g} ML") for p in species.coverage_model]
+		for config, label in configurations:
+			if not config.atom_composition or config.fragment_compositions is None:
+				continue
+			total = Counter(config.atom_composition)
+			fragments = Counter()
+			for fragment in config.fragment_compositions:
+				fragments.update(fragment)
+			if any(number > total[element] for element, number in fragments.items()):
+				raise ValueError(f"{label}: fragment composition exceeds the total atomic composition.")
+			if kind == "molecule":
+				expected = total
+			elif kind == "surface":
+				expected = Counter()
+			elif kind in {"adsorbate", "transitionstate", "ts"}:
+				surface = surfaces.get(species.sites)
+				if surface is None or not surface.atom_composition:
+					continue
+				expected = total.copy()
+				expected.subtract(surface.atom_composition)
+				if any(number < 0 for number in expected.values()):
+					raise ValueError(f"{label}: atomic composition is incompatible with the reference surface.")
+				expected = +expected
+			else:
+				continue
+			if fragments != expected:
+				raise ValueError(f"{label}: fragment composition {dict(fragments)} != expected {dict(expected)}.")
+
 def read_input(filename: str) -> MKModel:
 	model = MKModel()
 	with open(filename) as fh:
@@ -500,6 +572,7 @@ def read_input(filename: str) -> MKModel:
 		i += 1
 	molecular_prop(model)
 	validate_coverage_models(model)
+	validate_composition_data(model)
 	return model
 
 

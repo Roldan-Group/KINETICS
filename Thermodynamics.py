@@ -414,7 +414,7 @@ class Interpolation:
 		for species in self.model.species.values():
 			#print(f"\t   Processing {species.name}: {len(species.coverage_model)} coverage points", flush=True,)
 			self.build_species(species)
-			print(f"\t\t   Completed {species.name}", flush=True)
+			#print(f"\t\t   Completed {species.name}", flush=True)
 
 	def build_species(self, species):
 		thermo = species.thermo

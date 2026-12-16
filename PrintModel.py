@@ -17,7 +17,7 @@ import sympy as sp
 import matplotlib as mpl
 mpl.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import SymmetricalLogLocator, MaxNLocator
+from matplotlib.ticker import SymmetricalLogLocator, MaxNLocator, ScalarFormatter
 from matplotlib import cm, colors
 #plt.rcParams["path.simplify"] = False
 from scipy.signal import find_peaks
@@ -31,6 +31,112 @@ icolour = ["b", "r", "c", "g", "m", "y", "grey", "olive", "brown", "pink", "dark
 iliner = ['-', '--', '-.', ':', (0, (3, 5, 1, 5, 1, 5)), (0, (5, 1)), (0, (3, 1, 1, 1)), (0, (3, 1, 1, 1, 1, 1))]
 ipatterns = ["///", "...", "xx", "**", "\\", "|", "--", "++", "oo", "OO"]
 
+
+
+def format_thermodynamic_axis(ax):
+	"""Apply scientific notation to linear thermodynamic plot axes."""
+	for axis, scale in [(ax.xaxis, ax.get_xscale()), (ax.yaxis, ax.get_yscale())]:
+		if scale != "linear":
+			continue
+		formatter = ScalarFormatter(useMathText=True, useOffset=False)
+		formatter.set_scientific(True)
+		formatter.set_powerlimits((-3, 4))
+		axis.set_major_formatter(formatter)
+		axis.set_major_locator(MaxNLocator(nbins=6))
+		axis.get_offset_text().set_fontsize(14)
+
+def isothermal_reference_lines(model, temperatures=None, *, steady=False):
+	"""Report the initial and steady-state conditions of isothermal experiments."""
+	lines = ["Isothermal experimental conditions:"]
+	result = model.experiments.isothermal
+	# Extract the temperature range and duration of the stored experiment.
+	if result is not None and result.values.size:
+		values = np.asarray(result.values, dtype=float)
+		if temperatures is None:
+			temperatures = np.unique(values[:, 0])
+		lines.append(f"Time interval = {values[:, 1].min():g} - {values[:, 1].max():g} s")
+	temperatures = [] if temperatures is None else sorted(set(map(float, temperatures)))
+	if temperatures:
+		lines.append("Temperatures (K) = " + ", ".join(f"{T:g}" for T in temperatures))
+	# Report the initial gas partial pressures and adsorbate populations.
+	lines.append("Initial species conditions:")
+	for name, species in model.species.items():
+		kind = species.kind.lower()
+		if kind == "molecule":
+			lines.append(f"  {name}: partial pressure = {species.pressure0:.6e} Pa")
+		elif kind == "adsorbate":
+			lines.append(f"  {name}: population = {species.coverage0:.6e} ML")
+	# Report the unperturbed steady-state populations used in the diagnostics.
+	if steady:
+		states = getattr(model.diagnostics, "steady_states", {})
+		for temperature in temperatures:
+			state = states.get(temperature)
+			if state is None:
+				lines.append(f"Steady state at {temperature:g} K: unavailable")
+				continue
+			lines.append(f"Steady-state conditions at {temperature:g} K:")
+			for name, value in state.items():
+				species = model.species[name]
+				unit = "Pa" if species.kind.lower() == "molecule" else "ML"
+				lines.append(f"  {name} = {value:.6e} {unit}")
+			# Calculate occupied and vacant fractions for each independent surface.
+			for surface in model.species.values():
+				if surface.kind.lower() != "surface":
+					continue
+				occupied = sum(value * float(model.species[name].nsites or 0.0)
+							   for name, value in state.items()
+							   if model.species[name].kind.lower() == "adsorbate"
+							   and model.species[name].sites == surface.sites)
+				lines.append(f"  Occupied fraction of {surface.name} = {occupied:.6e} ML")
+				lines.append(f"  Vacant fraction of {surface.name} = {1.0 - occupied:.6e} ML")
+	return lines
+
+def tpr_reference_lines(model, result):
+	"""Report the experimental conditions and surface populations of a TPR simulation."""
+	metadata = result.metadata
+	# Describe the temperature ramp and numerical integration conditions.
+	lines = [f"TPR experiment: {result.gas}",
+			 f"Heating rate = {result.heating_rate:g} K/min",
+			 f"Heating rate = {metadata.get('beta_K_per_s')} K/s",
+			 f"Initial adsorbate = {metadata.get('initial_adsorbate')}",
+			 f"Integration time = {metadata.get('integration_time_s')} s",
+			 f"ODE solver = {metadata.get('solver_method')}",
+			 "Gas-phase reactants are excluded during the temperature ramp."]
+	# Report the actual temperature range used during the experiment.
+	if len(result.temperatures):
+		lines.append(f"Initial temperature = {result.temperatures[0]:g} K")
+		lines.append(f"Final temperature = {result.temperatures[-1]:g} K")
+	# Report the adsorbate populations after preparation and after heating.
+	if result.concentrations.size:
+		lines.append("Adsorbate populations at the beginning and end of the ramp:")
+		for i, name in enumerate(result.adsorbates):
+			initial = result.concentrations[0, i]
+			final = result.concentrations[-1, i]
+			lines.append(f"  {name}: initial = {initial:.6e} ML; final = {final:.6e} ML")
+		# Calculate the occupied and vacant fractions of each independent surface.
+		for surface in model.species.values():
+			if surface.kind.lower() != "surface":
+				continue
+			initial, final = 0.0, 0.0
+			for i, name in enumerate(result.adsorbates):
+				species = model.species[name]
+				if species.sites != surface.sites:
+					continue
+				# Account for the kinetic footprint of each adsorbate.
+				footprint = 1.0 if species.nsites is None else float(species.nsites)
+				initial += footprint * result.concentrations[0, i]
+				final += footprint * result.concentrations[-1, i]
+			lines.append(f"  {surface.name}: initial occupied fraction = {initial:.6e} ML")
+			lines.append(f"  {surface.name}: final occupied fraction = {final:.6e} ML")
+			lines.append(f"  {surface.name}: initial vacant fraction = {1.0 - initial:.6e} ML")
+			lines.append(f"  {surface.name}: final vacant fraction = {1.0 - final:.6e} ML")
+	# Include the surface-only pre-equilibration conditions, when available.
+	preparation = metadata.get("pre_equilibration")
+	if preparation:
+		lines.append("Surface-only pre-equilibration metadata:")
+		for key, value in preparation.items():
+			lines.append(f"  {key} = {value}")
+	return lines
 
 def ensure_dir(path: str | Path) -> Path:
 	path = Path(path)
@@ -424,31 +530,51 @@ class ThermodynamicsReporter:
 		self.write_table(species, species_dir / "Gibbs.dat", ["Temperature(K)", *fields], self.table_rows(species, fields),
 						 title=f"Gibbs free energy for {species.name} [eV]",)
 
+	def ir_configurations(self, species):
+		"""Collect valid IR frequencies and intensities from all DFT configurations."""
+		configurations = []
+		def add_configuration(config, label, stem, theta=None):
+			# Retrieve the original calculated modes without thermodynamic weighting.
+			frequencies = np.asarray(getattr(config, "frequencies", []) or [], dtype=float)
+			intensities = np.asarray(getattr(config, "ir_intensities", []) or [], dtype=float)
+			if frequencies.size == 0 or intensities.size == 0:
+				return
+			if frequencies.size != intensities.size:
+				raise ValueError(f"{species.name}: inconsistent IR frequencies and intensities.")
+			# Exclude imaginary frequencies and invalid intensities.
+			valid = (np.isfinite(frequencies) & np.isfinite(intensities)
+					 & (frequencies > 0.0) & (intensities >= 0.0))
+			if np.any(valid):
+				configurations.append((label, stem, frequencies[valid], intensities[valid], theta))
+		# Retain the parent DFT spectrum when available.
+		add_configuration(species, "Reference", "IR_spectrum")
+		# Include all DFT coverage configurations carrying IR intensity data.
+		for point in sorted(species.coverage_model, key=lambda item: item.coverage):
+			theta = float(point.coverage)
+			add_configuration(point, f"{theta:.6f} ML", f"IR_spectrum_{theta:.6f}ML", theta)
+		return configurations
+
 	def write_ir_spectrum(self, species, species_dir):
-		"""Write calculated vibrational frequencies and IR intensities."""
-		frequencies = getattr(species, "frequencies", []) or []
-		intensities = getattr(species, "ir_intensities", []) or []
-		if not frequencies or not intensities:
-			return
-		n_modes = min(len(frequencies), len(intensities),)
-		frequencies = np.asarray(frequencies[:n_modes], dtype=float,)
-		intensities = np.asarray(intensities[:n_modes], dtype=float,)
-		# Remove invalid entries. Keep all valid vibrational modes;
-		# the plotting routine can apply its own frequency window.
-		mask = (np.isfinite(frequencies) & np.isfinite(intensities))
-		frequencies = frequencies[mask]
-		intensities = intensities[mask]
-		if frequencies.size == 0:
-			return
-		output_file = species_dir / "IR_spectrum.dat"
-		with open(output_file, "w") as output:
-			output.write(f"# IR spectrum for {species.name}\n")
-			for line in self.condition_header(species):
-				output.write(f"# {line}\n")
-			output.write("#\n")
-			output.write("# Wavenumber(cm^-1)\tIR_intensity(a.u.)\n")
-			for frequency, intensity in zip(frequencies, intensities,):
-				output.write(f"{frequency:15.3f}\t{intensity:15.3e}\n")
+		"""Write the intrinsic IR spectrum of every available DFT configuration."""
+		for label, stem, frequencies, intensities, theta in self.ir_configurations(species):
+			notes = [f"Intrinsic IR spectrum of {species.name}",
+					 f"Species type = {species.kind}",
+					 f"DFT configuration = {label}",
+					 "Positive vibrational frequencies calculated from the normal modes.",
+					 "IR intensities are proportional to squared normal-mode dipole derivatives.",
+					 "Intensities are expressed in arbitrary units.",
+					 "No kinetic population or thermodynamic vibrational weighting is applied.",
+					 "These are discrete vibrational lines before Gaussian broadening."]
+			if theta is None:
+				notes.extend(self.condition_header(species))
+			else:
+				# Identify the actual DFT coverage, rather than the initial kinetic coverage.
+				notes.extend([f"Site identity = {species.sites}",
+							  f"Spectral DFT coverage = {theta:.6f} ML"])
+			rows = np.column_stack([frequencies, intensities]).tolist()
+			Writer.write(filename=species_dir / f"{stem}.dat",
+						 header=["Wavenumber(cm-1)", "IR_intensity(a.u.)"],
+						 rows=rows, title="\n# ".join(notes))
 
 	def write_vibrational_weights(self, species, species_dir):
 		frequencies = np.asarray(species.frequencies, dtype=float,)
@@ -500,6 +626,7 @@ class ThermodynamicsReporter:
 		ax.set_ylabel(f'{ylabel}', fontsize=18, )
 		ax.set_title(species.name, fontsize=18, )
 		#ax.legend()
+		format_thermodynamic_axis(ax)	# Format the thermodynamic axis without changing its linear scale.
 		fig.tight_layout()
 		fig.savefig(species_dir / filename, dpi=300, transparent=True)
 		plt.close(fig)
@@ -571,6 +698,7 @@ class ThermodynamicsReporter:
 		ax.set_ylabel(r"$E_0(\theta)-E_0(0)$ (eV)", fontsize=18)
 		ax.set_title(species.name, fontsize=18)
 		ax.set_xlim(0.0, 1.0)
+		format_thermodynamic_axis(ax)	# Apply consistent numerical formatting to the energy axis.
 		fig.tight_layout()
 		fig.savefig(species_dir / "E0_coverage.svg", dpi=300, transparent=True,)
 		plt.close(fig)
@@ -684,46 +812,48 @@ class ThermodynamicsReporter:
 			ax.set_ylabel(label, fontsize=18)
 			ax.set_title(species.name, fontsize=18)
 			ax.tick_params(labelsize=16)
-			ax.ticklabel_format(axis="y", useOffset=False)
+			# Use scientific notation for very small and very large thermodynamic values.
+			format_thermodynamic_axis(ax)
 			ax.set_xlim(0.0, 1.0)
 			ax.legend(fontsize=16, frameon=False)
 			fig.tight_layout()
 			fig.savefig(species_dir / f"{stem}.svg", dpi=300, transparent=True,)
 			plt.close(fig)
 
-	def plot_ir_spectrum(self, species, species_dir, *, freq_min=500.0, freq_max=4500.0, points=5000, sigma=8.0,):
-		"""Plot the intrinsic IR spectrum of one species."""
-		frequencies = getattr(species, "frequencies", []) or []
-		intensities = getattr(species, "ir_intensities", []) or []
-		if not frequencies or not intensities:
+	def plot_ir_spectrum(self, species, species_dir, *, freq_min=50.0, freq_max=4500.0,
+						 points=5000, sigma=8.0):
+		"""Plot calculated IR spectra for molecules, adsorbates and coverage configurations."""
+		configurations = self.ir_configurations(species)
+		if not configurations:
+			if species.kind.lower() == "adsorbate":
+				print(f"WARNING: No IR intensities available for {species.name}.", flush=True)
 			return
-		n_modes = min(len(frequencies), len(intensities),)
-		frequencies = np.asarray(frequencies[:n_modes], dtype=float,)
-		intensities = np.asarray(intensities[:n_modes], dtype=float,)
-		# Keep only physical vibrational frequencies in the requested spectral window.
-		mask = (np.isfinite(frequencies) & np.isfinite(intensities) & (frequencies >= freq_min) &
-				(frequencies <= freq_max))
-		frequencies = frequencies[mask]
-		intensities = intensities[mask]
-		if frequencies.size == 0:
-			return
-		wavenumbers = np.linspace(freq_min, freq_max, points,)
-		spectrum = np.zeros_like(wavenumbers, dtype=float,)
-		for frequency, intensity in zip(frequencies, intensities,):
-			spectrum += intensity * np.exp(-((wavenumbers - frequency) ** 2 / (2.0 * sigma ** 2)))
-		fig, ax = plt.subplots(figsize=(10, 6), clear=True,)
-		ax.plot(wavenumbers, spectrum, linewidth=1.5,)
-		# Optional sticks showing the actual calculated normal modes.
-		#ax.vlines(frequencies, 0.0, intensities, linewidth=0.8, alpha=0.5,)
-		# Conventional IR presentation: high wavenumber on the left.
-		ax.set_xlim(freq_max, freq_min,)
-		ax.set_xlabel(r"Wavenumber ($cm^{-1}$)", fontsize=18,)
-		ax.set_ylabel("IR intensity ($a.u.$)", fontsize=18,)
-		ax.set_title(f"IR spectrum of {chem_label(species.name)}", fontsize=18,)
-		ax.tick_params(axis="both", labelsize=16,)
+		# Prefer coverage-resolved spectra when available.
+		coverage_configs = [item for item in configurations if item[4] is not None]
+		if coverage_configs:
+			configurations = coverage_configs
+		wavenumbers = np.linspace(freq_min, freq_max, points)
+		fig, ax = plt.subplots(figsize=(10, 6), clear=True)
+		for i, (label, stem, frequencies, intensities, theta) in enumerate(configurations):
+			# Broaden each calculated vibrational mode using a Gaussian function.
+			spectrum = np.zeros_like(wavenumbers)
+			for frequency, intensity in zip(frequencies, intensities):
+				if freq_min <= frequency <= freq_max:
+					spectrum += intensity * np.exp(-0.5 * ((wavenumbers - frequency) / sigma) ** 2)
+			ax.plot(wavenumbers, spectrum, color=icolour[i % len(icolour)],
+					linestyle=iliner[i % len(iliner)], linewidth=1.5, label=label)
+		# Use the conventional IR axis orientation and preserve relative intensities.
+		ax.set_xlim(freq_max, freq_min)
+		ax.set_xlabel(r"Wavenumber ($cm^{-1}$)", fontsize=18)
+		ax.set_ylabel(r"IR intensity ($a.u.$)", fontsize=18)
+		ax.set_title(f"IR spectrum of {chem_label(species.name)}", fontsize=18)
+		ax.tick_params(axis="both", labelsize=16)
 		ax.margins(y=0.10)
+		format_thermodynamic_axis(ax)
+		if coverage_configs:
+			ax.legend(fontsize=12, frameon=False, title="DFT coverage")
 		fig.tight_layout()
-		fig.savefig(species_dir / "IR_spectrum.svg", dpi=300, transparent=True, bbox_inches="tight",)
+		fig.savefig(species_dir / "IR_spectrum.svg", dpi=300, transparent=True, bbox_inches="tight")
 		plt.close(fig)
 
 
@@ -751,6 +881,72 @@ class KineticsReporter:
 		self.plot_reaction_energies()
 
 		self._array_cache.clear()
+
+	def initial_coverage_label(self):
+		references = self.model.kinetics.matched_references
+		if references:
+			values = []
+			ref_names = sorted({reference[0] for reference in references.values()})
+			for name in ref_names:
+				species = self.model.species[name]
+				footprint = 1.0 if species.nsites is None else float(species.nsites)
+				theta = self.initial_state[sp.Symbol(name)] * footprint
+				values.append(f"{name} ({species.sites}) = {theta:.4f} ML")
+			return "Initial spectator coverage: " + ", ".join(values)
+		coverage_by_site = {}
+		for symbol, population in self.initial_state.items():
+			species = self.model.species[str(symbol)]
+			footprint = 1.0 if species.nsites is None else float(species.nsites)
+			site = species.sites
+			coverage_by_site[site] = coverage_by_site.get(site, 0.0) + footprint * population
+		values = ", ".join(f"{site} = {theta:.4f} ML" for site, theta in coverage_by_site.items())
+		return f"Initial coverage: {values or '0 ML'}"
+
+	def kinetic_reference_lines(self):
+		lines = [self.initial_coverage_label()]
+		populations = ", ".join(f"{symbol} = {value:.6f} ML" for symbol, value in self.initial_state.items())
+		if populations:
+			lines.append(f"Initial populations: {populations}")
+		references = self.model.kinetics.matched_references
+		for pid in self.model.processes:
+			if pid not in references:
+				lines.append(f"Process {pid}: fixed DFT energy reference; no coverage interpolation.")
+				continue
+			name, site, coverages = references[pid]
+			species = self.model.species[name]
+			footprint = 1.0 if species.nsites is None else float(species.nsites)
+			theta = self.initial_state[sp.Symbol(name)] * footprint
+			lower = min(coverages)
+			upper = max(coverages)
+			mode = "extrapolation" if theta < lower or theta > upper else "within fitted range"
+			lines.append(f"Process {pid}: {name} ({site}) = {theta:.6f} ML ({mode}).")
+			lines.append(f"Process {pid}: matched DFT coverage range = {lower:.6f} - {upper:.6f} ML.")
+		return lines
+
+	def profile_reference_lines(self):
+		lines = []
+		references = self.model.kinetics.matched_references
+		surfaces = {s.sites: s for s in self.model.species.values() if s.kind.lower() == "surface"}
+		for pid, process in self.model.processes.items():
+			if pid in references:
+				name, site, coverages = references[pid]
+				lines.append(f"Process {pid}: {name} ({site}), spectator DFT coverage = {min(coverages):.6f} ML.")
+				continue
+			lines.append(f"Process {pid}: fixed DFT configurations.")
+			names = sorted({item.species for item in (*process.reactants, *process.ts, *process.products)})
+			for name in names:
+				species = self.model.species[name]
+				if species.kind.lower() not in {"adsorbate", "transitionstate", "ts"}:
+					continue
+				surface = surfaces.get(species.sites)
+				maxsites = getattr(surface, "maxsites", None)
+				dft_sites = getattr(species, "dft_sites", None)
+				if maxsites and dft_sites is not None:
+					theta = dft_sites / maxsites
+					lines.append(f"  {name}: input DFT coverage = {theta:.6f} ML (ISITES/MAXSITES).")
+				else:
+					lines.append(f"  {name}: DFT coverage not specified.")
+		return lines
 
 	def temperatures(self):
 		if self.model.conditions.temperature is None:
@@ -816,10 +1012,26 @@ class KineticsReporter:
 		return values
 
 	def evaluate_kinetic_fields(self, fields):
-		temperatures = np.asarray(self.temperatures(), dtype=float,)
+		"""Evaluate kinetic properties and validate non-negative kinetic coefficients."""
+		temperatures = np.asarray(self.temperatures(), dtype=float)
 		process_items = list(self.model.kinetics.by_process.items())
-		evaluated = {pid: {field: self.evaluate_array(getattr(kinetics, field, None), temperatures,)
+		evaluated = {pid: {field: self.evaluate_array(getattr(kinetics, field, None), temperatures)
 						   for field in fields} for pid, kinetics in process_items}
+		# Energies may be negative, but elementary kinetic coefficients may not.
+		positive_fields = {"sticky", "arrhenius", "ktunneling", "krate0"}
+		for pid, properties in evaluated.items():
+			for field, values in properties.items():
+				if field not in positive_fields:
+					continue
+				invalid = (~np.isfinite(values)) | (values < 0.0)
+				# The sticking probability must also be bounded by unity.
+				if field == "sticky":
+					invalid |= values > 1.0 + 1.0e-12
+				if np.any(invalid):
+					i = int(np.flatnonzero(invalid)[0])
+					raise FloatingPointError(
+						f"Process {pid}: invalid {field} = {values[i]:.12e} "
+						f"at T={temperatures[i]:g} K. {self.initial_coverage_label()}")
 		return temperatures, process_items, evaluated
 
 	def kinetic_rows(self, fields, temperatures=None, process_items=None, evaluated=None,):
@@ -906,20 +1118,45 @@ class KineticsReporter:
 				raise ValueError(f"Malformed kinetic-profile row {row_number}: expected {expected_columns} "
 								 f"columns, got {len(row)}.")
 		output_file = self.root / "Profile.txt"
-		Writer.write(output_file, header, rows, title=("Electronic energies at the lowest supplied coverage for each species"),)
+		notes = ["Electronic DFT energy profile",
+				 "Energy contributions: E0 only; no ZPE or temperature-dependent contributions.",
+				 "Ea: electronic energy difference between the explicit TS and reactants.",
+				 "Er: electronic energy difference between products and reactants.",
+				 "No explicit TS: electronic activation energy is not available (---).",
+				 "Matched configurations use a common spectator-background energy reference."]
+		notes.extend(self.profile_reference_lines())
+		Writer.write(output_file, header, rows, title="\n# ".join(notes))
 		return output_file
 
 	def write_rate_constants(self):
-		fields = ["sticky", "arrhenius", "ktunneling", "krate0",]
-		Writer.write(filename=self.root / "Rate_constants.dat", header=["Temperature(K)", "Process", "Kind", *fields,],
-					 rows=self.kinetic_rows(fields), title="Rate constat distributions at initial coverage",)
+		fields = ["sticky", "arrhenius", "ktunneling", "krate0"]
+		notes = ["Elementary rate constants",
+		         "Individual rate constants must be finite and non-negative.",
+		         "For adsorption with one gas reactant, krate0 is expressed in Pa^-1 s^-1.",
+		         "For purely surface elementary steps, krate0 is expressed in s^-1.",
+		         "More generally, rate constant units depend on the gas-pressure reaction orders.",
+				 "Activation barrier: electronic energy plus zero-point energy correction (E0 + ZPE).",
+				 "Arrhenius: temperature-dependent prefactor or molecular impingement factor.",
+				 "sticky: adsorption sticking coefficient; set to unity for non-adsorption processes.",
+				 "ktunneling: Wigner tunnelling correction.",
+				 "krate0: rate constant before multiplication by the reactant factors of the rate equation."]
+		notes.extend(self.kinetic_reference_lines())
+		Writer.write(filename=self.root / "Rate_constants.dat",
+					 header=["Temperature(K)", "Process", "Kind", *fields],
+					 rows=self.kinetic_rows(fields), title="\n# ".join(notes))
 
 	def write_reaction_energies(self):
-		fields = ["activation", "activation_gibbs", "reaction_energy",]
+		fields = ["activation", "activation_gibbs", "reaction_energy"]
+		notes = ["Elementary activation and reaction energies",
+				 "Ea: electronic activation energy including the zero-point energy correction (E0 + ZPE).",
+				 "Ga: activation Gibbs free energy including ZPE and partition-function contributions.",
+				 "Gr: products minus reactants Gibbs free energy.",
+				 "Without an explicit TS, Ea = max(0, reaction energy including ZPE)."]
+		notes.extend(self.kinetic_reference_lines())
 		Writer.write(filename=self.root / "Reaction_energies.dat",
-					 header=["Temperature(K)", "Process", "Kind", "Ea_E0+ZPE(eV)", "Ga_activation(eV)", "Gr_reaction(eV)",],
-					 rows=self.kinetic_rows(fields), title=("Electronic activation barriers and "
-					                                       "Gibbs energies at initial coverage",))
+					 header=["Temperature(K)", "Process", "Kind",
+							 "Ea_E0+ZPE(eV)", "Ga_activation(eV)", "Gr_reaction(eV)"],
+					 rows=self.kinetic_rows(fields), title="\n# ".join(notes))
 
 	@staticmethod
 	def _coefficient_for(items, species_name: str) -> float:
@@ -1030,16 +1267,41 @@ class KineticsReporter:
 			final_values.append(values[-1])
 		plot_initial_final_bars(labels=process_ids, initial_values=initial_values, final_values=final_values,
 								initial_temperature=temp_initial, final_temperature=temp_final,
-								output=self.root / f"{filename}.svg", title=f"{field} at initial coverage",
-								ylabel=ylabel, xlabel="Process ID", logy=logy,)
+								output=self.root / f"{filename}.svg", ylabel=ylabel, xlabel="Process ID", logy=logy,
+								title=f"{filename.replace('_', ' ')}\n{self.initial_coverage_label()}",)
 
 	def plot_rate_constants(self):
 		self.plot_process_field(field="krate0", filename="Rate_constants",
-								ylabel="Rate constant, $K$ $(M^{\\dagger}/s)$", logy=True,)
+								ylabel="Elementary rate constant, $K_i$ $(M^{\\dagger}/s)$", logy=True,)
 
 	def plot_activation_energies(self):
-		self.plot_process_field(field="activation", filename="Activation_energies",
-								ylabel=r"Activation energy, $\Delta E^\ddagger$ $(eV)$", logy=False,)
+		temperatures = np.asarray(self.temperatures(), dtype=float)
+		if temperatures.size == 0:
+			return
+		labels = []
+		values = []
+		for pid, kinetics in self.model.kinetics.by_process.items():
+			energy = self.evaluate_array(kinetics.activation, temperatures[:1])[0]
+			labels.append(pid)
+			values.append(energy)
+			if energy < 0.0:
+				print(f"WARNING: Process {pid}: negative activation energy = {energy:.6f} eV.", flush=True)
+		if not labels:
+			return
+		x = np.arange(len(labels))
+		fig, ax = plt.subplots(figsize=(max(10.0, 0.45 * len(labels)), 6.0), clear=True)
+		ax.bar(x, values, width=0.65, edgecolor="black")
+		ax.set_xticks(x)
+		ax.set_xticklabels(labels, rotation=45, ha="right")
+		ax.set_xlabel("Process ID", fontsize=18)
+		ax.set_ylabel(r"Activation energy, $E_a^{E_0+ZPE}$ (eV)", fontsize=18)
+		ax.set_title(f"Activation energies\n{self.initial_coverage_label()}", fontsize=18)
+		ax.tick_params(axis="both", labelsize=16)
+		ax.axhline(0.0, color="black", linewidth=0.8)
+		ax.margins(y=0.15)
+		fig.tight_layout()
+		fig.savefig(self.root / "Activation_energies.svg", dpi=300, transparent=True, bbox_inches="tight")
+		plt.close(fig)
 
 	def plot_reaction_energies(self):
 		self.plot_process_field(field="reaction_energy", filename="Reaction_energies",
@@ -1061,9 +1323,19 @@ class ExperimentReporter:
 				self.write_tpr()
 
 	def write_isothermal(self):
+		"""Write the complete transient isothermal experiment."""
 		result = self.model.experiments.isothermal
-		Writer.write(filename=self.root / "Isothermal.dat", header=result.headers, rows=result.values.tolist(),
-					 title="Isothermal microkinetic simulation",)
+		# Store the data alongside the isothermal plots.
+		filename = self.root / "Isothermal" / "Isothermal.dat"
+		notes = ["Isothermal microkinetic simulation",
+				 "Temperature is expressed in K and time in seconds.",
+				 "Gas-phase variables represent partial pressures in Pa.",
+				 "Adsorbate populations are expressed in ML.",
+				 "Surface columns represent the fraction of unoccupied surface sites.",
+				 "Each temperature corresponds to an independent isothermal experiment."]
+		notes.extend(isothermal_reference_lines(self.model))
+		Writer.write(filename=filename, header=result.headers,
+					 rows=result.values.tolist(), title="\n# ".join(notes))
 
 	def write_tpr(self):
 		tpr_dir = self.root / "TPR"
@@ -1077,25 +1349,33 @@ class ExperimentReporter:
 			#self.write_tpr_metadata(result, gas_dir / f"{label}_metadata.dat",)
 
 	def write_tpr_concentrations(self, result, filename):
-		rows = []
-		for i, temperature in enumerate(result.temperatures):
-			row = [temperature]
-			for j in range(len(result.adsorbates)):
-				row.append(result.concentrations[i, j])
-			rows.append(row)
-		Writer.write(filename=filename, header=["Temperature(K)", *result.adsorbates,], rows=rows,
-					 title=(f"TPR adsorbate concentrations for {result.gas} at {result.heating_rate:g} K/min"),)
+		"""Write the adsorbate populations throughout the temperature ramp."""
+		notes = ["Temperature-programmed adsorbate populations",
+				 "Populations are expressed as adsorbates per reference surface site (ML).",
+				 "Occupied surface fraction = sum of population multiplied by FOOTPRINT.",
+				 "The first row corresponds to the state after surface-only preparation.",
+				 "The final row corresponds to the end of the temperature ramp."]
+		notes.extend(tpr_reference_lines(self.model, result))
+		# Combine temperature and the corresponding adsorbate populations.
+		rows = np.column_stack([result.temperatures, result.concentrations]).tolist()
+		header = ["Temperature(K)", *[f"{name}(ML)" for name in result.adsorbates]]
+		Writer.write(filename=filename, header=header, rows=rows, title="\n# ".join(notes))
 
 	def write_tpr_spectra(self, result, filename):
+		"""Write gas production rates during the temperature ramp."""
+		notes = ["Temperature-programmed gas production spectra",
+				 "Each column represents the production rate of one gaseous species.",
+				 "Rates are normalised per reference surface site.",
+				 "The signal represents production, not gas pressure or detector intensity.",
+				 "Gas-phase reactants are excluded from the heating mechanism."]
+		notes.extend(tpr_reference_lines(self.model, result))
+		gas_species = list(result.spectra)
 		rows = []
-		gas_species = list(result.spectra.keys())
+		# Assemble the gas production rates at every temperature.
 		for i, temperature in enumerate(result.temperatures):
-			row = [temperature]
-			for gas in gas_species:
-				row.append(result.spectra[gas][i])
-			rows.append(row)
-		Writer.write(filename=filename, header=["Temperature(K)", *gas_species,], rows=rows,
-					 title=(f"TPR gas production rates for {result.gas} at {result.heating_rate:g} K/min"),)
+			rows.append([temperature, *[result.spectra[gas][i] for gas in gas_species]])
+		header = ["Temperature(K)", *[f"{gas}(molecule/site/s)" for gas in gas_species]]
+		Writer.write(filename=filename, header=header, rows=rows, title="\n# ".join(notes))
 
 	def write_tpr_metadata(self, result, filename):
 		rows = [["Gas", result.gas], ["Heating_rate(K/min)", result.heating_rate],
@@ -1121,10 +1401,49 @@ class DiagnosticsReporter:
 			print("WARNING: model.diagnostics is None.", flush=True,)
 			return
 
-		self.write_table_result(diagnostics.steady_state_net_rates, self.net_rates_root / "Steady_state_net_rates.dat",)
-		self.write_table_result(diagnostics.average_net_rates, self.net_rates_root / "Average_net_rates.dat",)
-		self.write_table_result(diagnostics.equilibrium_control, self.drc_root / "Equilibrium_control.dat",)
-		self.write_table_result(diagnostics.drc_assessment, self.drc_root / "DRC_assessment.dat",)
+		self.write_table_result(
+			diagnostics.steady_state_net_rates, self.net_rates_root / "Steady_state_net_rates.dat",
+			notes=["Elementary net reaction rates at fixed-pressure surface steady state.",
+				   "Rate units: reaction events per reference surface site per second.",
+				   "Each column corresponds to a forward/reverse elementary reaction pair.",
+				   "Net rate = forward rate - reverse rate.",
+				   "Negative values indicate that the reverse reaction dominates."],
+			reference="steady")
+		# Time-averaged net elementary rates.
+		self.write_table_result(
+			diagnostics.average_net_rates, self.net_rates_root / "Average_net_rates.dat",
+			notes=["Time-averaged elementary net reaction rates.",
+				   "Rate units: reaction events per reference surface site per second.",
+				   "Average rate = integral of net rate over time / elapsed time.",
+				   "Calculated using trapezoidal integration of the stored isothermal trajectory.",
+				   "Negative values indicate preferential reaction in the reverse direction."],
+			reference="transient")
+		# Degree of equilibrium control.
+		self.write_table_result(
+			diagnostics.equilibrium_control, self.drc_root / "Equilibrium_control.dat",
+			notes=["Degree of equilibrium control (DEC); dimensionless.",
+				   "Observable: sum of positive net gas formation rates.",
+				   "DEC_i = forward logarithmic sensitivity - reverse logarithmic sensitivity.",
+				   "Positive values indicate that favouring the forward direction promotes production.",
+				   "Negative values indicate that favouring the reverse direction promotes production.",
+				   "Calculated at fixed-pressure surface steady state."],
+			reference="steady")
+		# Evaluate the suitability of the steady-state conditions for DRC analysis.
+		self.write_table_result(
+			diagnostics.drc_assessment, self.drc_root / "DRC_assessment.dat",
+			notes=["Heuristic assessment of the suitability of the DRC calculation.",
+				   "All numerical assessment coefficients are dimensionless.",
+				   "FluxImportance = abs(r_net) / sum(abs(r_net)).",
+				   "DistanceFromEquilibrium = abs(r_net) / (abs(r_forward) + epsilon).",
+				   "GlobalDistance = sum(abs(r_net)) / (sum(abs(r_forward)) + epsilon).",
+				   "Epsilon = 1e-30; used to avoid division by zero.",
+				   "Dormant: FluxImportance < 1e-6.",
+				   "Quasi-equilibrated: DistanceFromEquilibrium < 1e-3.",
+				   "Rate-controlling candidate: FluxImportance > 0.1, if not classified above.",
+				   "Intermediate: none of the previous criteria is satisfied.",
+				   "DRCRecommended is False near global equilibrium or without a controlling candidate.",
+				   "The classification is a heuristic and does not replace the calculated DRC."],
+			reference="steady")
 		self.write_control_tables(diagnostics.degree_of_rate_control, self.drc_root / "Degree_of_rate_control",)
 		self.write_control_tables(diagnostics.degree_of_selectivity_control, self.drc_root/"Degree_of_selectivity_control",)
 		self.write_reaction_pathways()
@@ -1205,60 +1524,139 @@ class DiagnosticsReporter:
 					if coefficient != 0.0:
 						fh.write(f"  {species_name}: {coefficient:+g}\n")
 
-	def write_control_tables(self, tables, directory):  # WITH several tables
+	def write_control_tables(self, tables, directory):
+		"""Write a separate control table for every net-produced gaseous species."""
 		if not tables:
 			return
-		directory.mkdir(parents=True, exist_ok=True,)
+		directory.mkdir(parents=True, exist_ok=True)
 		for name, table in tables.items():
 			if table is None:
 				continue
-			self.write_table_result(table, directory / f"{name}.dat",)
+			notes = [f"Product species: {name}",
+					 "All control coefficients are dimensionless.",
+					 "Gas partial pressures remain fixed.",
+					 "Surface concentrations respond to the kinetic perturbation.",
+					 "Forward and reverse rate-constant sensitivities are added for each step.",
+					 "A positive coefficient indicates promotion of the selected observable.",
+					 "A negative coefficient indicates inhibition of the selected observable."]
+			if directory.name == "Degree_of_rate_control":
+				# Sensitivity of the logarithm of the product formation rate.
+				notes.extend(["Degree of rate control (DRC)",
+							  "DRC_i = d ln(R_product) / d ln(k_forward_i)",
+							  "        + d ln(R_product) / d ln(k_reverse_i)",
+							  "R_product is the net formation rate of the selected gas."])
+			elif directory.name == "Degree_of_selectivity_control":
+				# Sensitivity of the logarithm of product selectivity.
+				notes.extend(["Degree of selectivity control (DSC)",
+							  "DSC_i = d ln(S_product) / d ln(k_forward_i)",
+							  "        + d ln(S_product) / d ln(k_reverse_i)",
+							  "S_product = R_product / sum of positive net gas formation rates."])
+			self.write_table_result(table, directory / f"{name}.dat",
+									notes=notes, reference="steady")
 
-	def write_table_result(self, table, filename):
+	def write_table_result(self, table, filename, *, notes=None, reference=None):
+		"""Write a diagnostic table with optional explanations and experimental conditions."""
 		if table is None:
-			print(f"WARNING: table for {filename.name} is None; file not written.", flush=True,)
+			print(f"WARNING: table for {filename.name} is None; file not written.", flush=True)
 			return
 		if not table.rows:
-			print(f"WARNING: table for {filename.name} has no rows; file not written.", flush=True,)
+			print(f"WARNING: table for {filename.name} has no rows; file not written.", flush=True)
 			return
-		Writer.write(filename=filename, header=table.headers, rows=table.rows, title=filename.stem.replace("_", " "),)
+		# Preserve the original table title and include additional explanations.
+		lines = [filename.stem.replace("_", " ")]
+		lines.extend(notes or [])
+		if reference in {"steady", "transient"}:
+			temperatures = sorted({float(row[0]) for row in table.rows})
+			lines.extend(isothermal_reference_lines(self.model, temperatures,
+													steady=(reference == "steady")))
+		# Add temperature units without modifying the original in-memory table.
+		header = list(table.headers)
+		if header and header[0] == "Temperature":
+			header[0] = "Temperature(K)"
+		Writer.write(filename=filename, header=header, rows=table.rows, title="\n# ".join(lines))
 
 	def write_reaction_pathways(self):
+		"""Write directed reaction pathways obtained from steady-state net fluxes."""
 		diagnostics = self.model.diagnostics
 		directory = self.root / "Reaction_pathways"
 		directory.mkdir(parents=True, exist_ok=True)
+		notes = ["Flux-weighted reaction pathways",
+				 "Fluxes are evaluated at the fixed-pressure surface steady state.",
+				 "Each edge follows the dominant direction of an elementary reaction.",
+				 "Flux = absolute value of the forward minus reverse reaction rate.",
+				 "Fluxes from reactions connecting the same species are added.",
+				 "The network describes reaction connectivity, not atom-by-atom transport.",
+				 "Fluxes are not multiplied by individual species stoichiometric coefficients."]
+		temperatures = [pathway.temperature for pathway in diagnostics.reaction_pathways]
+		notes.extend(isothermal_reference_lines(self.model, temperatures, steady=True))
 		rows = []
 		for pathway in diagnostics.reaction_pathways:
 			for reactant, product, flux in pathway.edges:
-				rows.append([pathway.temperature, reactant, product, flux,])
-		Writer.write(filename=directory / "Reaction_pathways.dat", header=["Temperature($K$)", "Reactant", "Product",
-																		   "NetFlux($s^{-1}$) ",],
-					 rows=rows, title="Flux-weighted reaction pathways",)
+				rows.append([pathway.temperature, reactant, product, flux])
+		Writer.write(filename=directory / "Reaction_pathways.dat",
+					 header=["Temperature(K)", "Reactant", "Product", "Flux(events/site/s)"],
+					 rows=rows, title="\n# ".join(notes))
 
 	def write_tpr_peaks(self):
+		"""Write the detected TPR peaks and integrated gas production."""
 		diagnostics = self.model.diagnostics
 		directory = self.root / "TPR"
 		directory.mkdir(parents=True, exist_ok=True)
+		notes = ["TPR/TPD peak summary",
+				 "SourceGas: gas used to identify the initially loaded adsorbate.",
+				 "SignalGas: gaseous species produced during the temperature ramp.",
+				 "PeakRate: gas production rate per reference surface site.",
+				 "PeakTemperature: temperature of the detected maximum.",
+				 "Peaks are detected using a threshold of 5% of the maximum signal.",
+				 "If no internal peak is detected, the global maximum is reported.",
+				 "TotalArea = integral of the entire production rate over time.",
+				 "The total area is repeated for multiple peaks of the same spectrum.",
+				 "TotalArea is not the independently integrated area of each peak."]
+		# Include the experimental conditions associated with every completed TPR.
+		for result in self.model.experiments.tpr:
+			notes.extend(tpr_reference_lines(self.model, result))
 		rows = []
 		for peak in diagnostics.tpr_peaks:
-			rows.append([peak.source_gas, peak.signal_gas, peak.heating_rate, peak.peak_temperature,
-						 peak.peak_rate, peak.area,])
-		Writer.write(filename=directory / "TPR_peaks.dat", header=["SourceGas", "SignalGas", "HeatingRate(K/min)",
-																   "PeakTemperature(K)", "PeakRate", "Area",],
-					 rows=rows, title="TPR peak summary",)
+			rows.append([peak.source_gas, peak.signal_gas, peak.heating_rate,
+						 peak.peak_temperature, peak.peak_rate, peak.area])
+		header = ["SourceGas", "SignalGas", "HeatingRate(K/min)", "PeakTemperature(K)",
+				  "PeakRate(molecule/site/s)", "TotalArea(molecule/site)"]
+		Writer.write(filename=directory / "TPR_peaks.dat", header=header,
+					 rows=rows, title="\n# ".join(notes))
 
 	def write_ir_spectra(self):
+		"""Write concentration-weighted IR spectra and their experimental conditions."""
 		diagnostics = self.model.diagnostics
 		directory = self.root / "IR_spectra"
 		directory.mkdir(parents=True, exist_ok=True)
 		for spectrum in diagnostics.ir_spectra:
-			filename = (directory / f"{spectrum.phase}_{spectrum.temperature:g}K.dat")
-			rows = []
+			filename = directory / f"{spectrum.phase}_{spectrum.temperature:g}K.dat"
+			notes = [f"IR evolution: {spectrum.phase}, {spectrum.temperature:g} K",
+					 f"Included species: {', '.join(spectrum.species)}",
+					 "Spectral intensities are not normalised to their maximum.",
+					 "Gaussian broadening of calculated vibrational modes.",
+					 f"Gaussian standard deviation = {spectrum.metadata.get('sigma_cm-1')} cm^-1"]
+			if spectrum.phase == "gas":	# Describe the concentration weighting used for each phase.
+				notes.append("Gas spectra are weighted by the partial pressures (Pa).")
+			else:
+				notes.append("Adsorbate spectra are weighted by the adsorbate populations (ML).")
+			missing = spectrum.metadata.get("missing_species", [])
+			if missing:
+				notes.append(f"Excluded species without IR data: {', '.join(missing)}")
+			if spectrum.metadata.get("coverage_dependent"):
+				notes.append("Spectra are interpolated linearly between available DFT coverage points.")
+				notes.append("Outside the DFT coverage range, the nearest spectrum is used.")
+				notes.append("Interpolation uses the total occupied fraction of the corresponding surface.")
+			else:
+				notes.append("Fixed reference spectra are used.")
+			notes.extend(isothermal_reference_lines(self.model, [spectrum.temperature]))
+			rows = []	# Write one row per time and wavenumber.
 			for i, time_value in enumerate(spectrum.times):
 				for j, wavenumber in enumerate(spectrum.wavenumbers):
-					rows.append([spectrum.temperature, time_value, wavenumber, spectrum.intensities[i, j],])
-			Writer.write(filename=filename, header=["Temperature(K)", "Time(s)", "Wavenumber(cm-1)", "Intensity",],
-						 rows=rows, title=(f"IR evolution: {spectrum.phase}, {spectrum.temperature:g} K"),)
+					rows.append([spectrum.temperature, time_value, wavenumber,
+								 spectrum.intensities[i, j]])
+			header = ["Temperature(K)", "Time(s)", "Wavenumber(cm-1)", "Intensity(a.u.)"]
+			Writer.write(filename=filename, header=header, rows=rows, title="\n# ".join(notes))
 
 	def plot_table_bars(self,table, filename, title, ylabel, *, logy=False,):
 		if table is None or not table.rows:
@@ -1479,12 +1877,16 @@ class DiagnosticsReporter:
 
 			# Always retain the first and final states.
 			time_indices = np.unique(np.concatenate(([0], time_indices, [len(times) - 1],)))
-			# Normalise all spectra using ONE maximum for this complete time-resolved spectrum.
 			plotted_intensities = intensities[:, freq_indices]
 			maximum_intensity = np.nanmax(plotted_intensities)
-			if (not np.isfinite(maximum_intensity) or maximum_intensity <= 0.0):
+			if not np.isfinite(maximum_intensity):
+				print(f"WARNING: Invalid IR spectrum for {spectrum.phase}.", flush=True)
 				continue
-			normalised_intensities = (plotted_intensities / maximum_intensity)
+			if maximum_intensity <= 0.0:
+				print(f"WARNING: Zero IR signal for {spectrum.phase} at {spectrum.temperature:g} K.", flush=True)
+				normalised_intensities = np.zeros_like(plotted_intensities)
+			else:
+				normalised_intensities = plotted_intensities / maximum_intensity
 			# Colour represents spectral intensity.
 			colour_norm = colors.Normalize(vmin=0.0, vmax=1.0,)
 			cmap = cm.viridis
@@ -1862,7 +2264,7 @@ def build_model(input_file: str, run_experiments: bool = True) -> Any:
 	if read_input is None:
 		raise RuntimeError("Could not import Main_refactored.read_input")
 	model = read_input(input_file)
-	for routine in [PartitionFunctions, Energy, Profile, RConstants, REquations]:
+	for routine in [PartitionFunctions, Energy, RConstants, REquations, Profile]:
 		if routine is None:
 			continue
 		try:
